@@ -56,6 +56,8 @@ import {
   KernelSize,
   NoiseEffect,
   RenderPass,
+  SMAAEffect,
+  SMAAPreset,
   TiltShiftEffect,
   ToneMappingEffect,
   ToneMappingMode,
@@ -86,6 +88,8 @@ export interface CityOptions {
   intro?: boolean;
   onHover?: (index: number) => void;
   onProgress?: (p: number) => void;
+  /** WebGL broke (context lost, repeated errors, or a black frame even without post FX): show the poster. */
+  onFail?: () => void;
 }
 
 const DEG = Math.PI / 180;
@@ -259,6 +263,11 @@ export class CityEngine {
   u = -1;
   uTarget = -1;
   intro = 0;
+  private realDt = 0;
+  private errors = 0;
+  private failed = false;
+  private frames = 0;
+  private readonly bornAt = performance.now();
   /** How far the camera still has to travel (screenshot tooling waits for this). */
   settle = 1;
   private simTime = 0;
@@ -291,6 +300,9 @@ export class CityEngine {
   private readonly tmp2 = new Vector3();
   private readonly ndc = new Vector2();
 
+  /** Debug switches from ?fx= (noshadow, nomsaa, notilt, nobloom). */
+  private readonly fx: string;
+
   constructor(opts: CityOptions) {
     this.opts = opts;
     this.tier = opts.tier;
@@ -301,16 +313,21 @@ export class CityEngine {
     this.dayP = this.dayTarget = opts.theme === 'light' ? 1 : 0;
     this.frameBudget = opts.tier === 'lite' ? 1000 / 31 : 0;
     this.playIntro = opts.intro !== false;
+    this.fx = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('fx') ?? '' : '';
 
     this.renderer = new WebGLRenderer({ canvas: opts.canvas, antialias: this.lite, alpha: false, powerPreference: 'high-performance', stencil: false });
     const dprCap = opts.tier === 'high' ? 1.5 : 1.25;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
     this.renderer.outputColorSpace = SRGBColorSpace;
     this.renderer.toneMapping = this.lite ? ACESFilmicToneMapping : NoToneMapping;
-    if (opts.tier === 'high') {
+    if (opts.tier === 'high' && !this.fx.includes('noshadow')) {
       this.renderer.shadowMap.enabled = true;
       this.renderer.shadowMap.type = PCFShadowMap;
     }
+    opts.canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this.fail();
+    });
     this.glowTex = glowTexture();
     this.disposables.push(this.glowTex);
     this.curve = new CatmullRomCurve3(ROAD.map(([x, z]) => new Vector3(x, 0, z)), false, 'catmullrom', 0.5);
@@ -320,7 +337,7 @@ export class CityEngine {
     }
     this.scene.fog = this.fog;
     this.scene.add(this.hemi, this.key, this.key.target);
-    if (opts.tier === 'high') {
+    if (opts.tier === 'high' && !this.fx.includes('noshadow')) {
       this.key.castShadow = true;
       this.key.shadow.mapSize.set(2048, 2048);
       this.key.shadow.bias = -0.0006;
@@ -480,7 +497,15 @@ export class CityEngine {
       const elapsed = now - this.last;
       if (this.frameBudget && elapsed < this.frameBudget) return;
       this.last = now;
-      this.frame(Math.min(elapsed / 1000, 0.05), now / 1000);
+      this.realDt = MathUtils.clamp(elapsed / 1000, 0, 0.25);
+      if (this.playIntro && this.intro < 1 && performance.now() - this.bornAt > 9000) this.intro = 0.999;
+      try {
+        this.frame(Math.min(Math.max(elapsed, 0) / 1000, 0.05), now / 1000);
+        this.errors = 0;
+      } catch (e) {
+        console.error('[city] frame failed', e);
+        if (++this.errors > 2) this.fail();
+      }
     };
     this.raf = requestAnimationFrame(loop);
   }
@@ -490,6 +515,44 @@ export class CityEngine {
     cancelAnimationFrame(this.raf);
   }
 
+  private fail(): void {
+    if (this.failed) return;
+    this.failed = true;
+    this.stop();
+    this.opts.onFail?.();
+  }
+
+  /**
+   * Some GPU / browser combos (seen on Firefox, Safari and some desktop drivers) return garbage from
+   * multisampled half-float buffers, which the bloom mip chain spreads into a black frame. Sample the
+   * finished frame a couple of times; if it is black, drop post-processing, and if it is still black,
+   * give up and let the poster show.
+   */
+  private checkHealth(): void {
+    const gl = this.renderer.getContext();
+    const w = gl.drawingBufferWidth;
+    const h = gl.drawingBufferHeight;
+    const px = new Uint8Array(4);
+    let max = 0;
+    this.renderer.setRenderTarget(null);
+    for (let i = 1; i < 6; i++)
+      for (let j = 1; j < 6; j++) {
+        gl.readPixels(Math.floor((w * i) / 6), Math.floor((h * j) / 6), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        max = Math.max(max, px[0], px[1], px[2]);
+      }
+    if (max > 6) return;
+    if (this.composer) {
+      console.warn('[city] black frame with post-processing; falling back to direct rendering');
+      this.composer.dispose();
+      this.composer = undefined;
+      this.renderer.toneMapping = ACESFilmicToneMapping;
+      this.frames = 0;
+    } else {
+      console.warn('[city] black frame; showing the poster');
+      this.fail();
+    }
+  }
+
   renderOnce(): void {
     this.frame(0.001, performance.now() / 1000);
   }
@@ -497,6 +560,7 @@ export class CityEngine {
   /** Advances the simulation by a fixed step and renders (offline capture / tests). */
   step(dt: number): void {
     this.simTime += dt;
+    this.realDt = dt;
     this.frame(dt, 1000 + this.simTime);
   }
 
@@ -1364,10 +1428,10 @@ export class CityEngine {
   private buildPost(): void {
     if (this.lite) return;
     const high = this.tier === 'high';
-    const composer = new EffectComposer(this.renderer, { frameBufferType: HalfFloatType, multisampling: high ? 4 : 0 });
+    const composer = new EffectComposer(this.renderer, { frameBufferType: HalfFloatType, multisampling: this.fx.includes('msaa') ? 4 : 0 });
     composer.addPass(new RenderPass(this.scene, this.camera));
     this.bloom = new BloomEffect({ mipmapBlur: true, luminanceThreshold: 0.9, luminanceSmoothing: 0.25, intensity: 1.0, radius: 0.68, levels: high ? 7 : 5 });
-    if (high) {
+    if (high && !this.fx.includes('notilt')) {
       this.tilt = new TiltShiftEffect({ focusArea: 0.72, feather: 0.3, offset: 0.02, kernelSize: KernelSize.SMALL, resolutionScale: 0.5 });
       composer.addPass(new EffectPass(this.camera, this.tilt));
     }
@@ -1376,6 +1440,7 @@ export class CityEngine {
     const noise = new NoiseEffect({ premultiply: true, blendFunction: BlendFunction.SCREEN });
     noise.blendMode.opacity.value = 0.045;
     composer.addPass(new EffectPass(this.camera, this.bloom, tone, vignette, noise));
+    if (high && !this.fx.includes('nosmaa')) composer.addPass(new EffectPass(this.camera, new SMAAEffect({ preset: SMAAPreset.MEDIUM })));
     composer.setSize(this.width, this.height, false);
     this.composer = composer;
   }
@@ -1385,7 +1450,7 @@ export class CityEngine {
   private frame(dt: number, time: number): void {
     U.uTime.value = time;
     if (this.intro < 1) {
-      this.intro = MathUtils.clamp(this.intro + dt / 3.8, 0, 1);
+      this.intro = MathUtils.clamp(this.intro + Math.max(dt, this.realDt) / 3.8, 0, 1);
       U.uRise.value = smooth(this.intro * 1.35);
       U.uOrigin.value = [this.towerPos.x, this.towerPos.z];
       this.lots.forEach((lot, i) => {
@@ -1418,6 +1483,8 @@ export class CityEngine {
     this.updateFx(dt, time);
     if (this.composer) this.composer.render(dt);
     else this.renderer.render(this.scene, this.camera);
+    this.frames++;
+    if (this.frames === 12 || this.frames === 45) this.checkHealth();
   }
 
   private dir(az: number, el: number, dist: number): Vector3 {

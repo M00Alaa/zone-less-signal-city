@@ -222,7 +222,7 @@ uniform vec3 uColor; uniform float uOpacity; uniform float uTime;
 varying vec2 vUv; varying vec3 vN; varying vec3 vV;
 void main(){
   float fres = pow(abs(dot(vN, vV)), 1.6);
-  float along = pow(vUv.y, 1.7) * smoothstep(1.0, 0.92, vUv.y);
+  float along = pow(vUv.y, 1.7) * (1.0 - smoothstep(0.92, 1.0, vUv.y));
   float dust = 0.85 + 0.15 * sin(vUv.y * 40.0 - uTime * 1.5 + vUv.x * 12.0);
   float a = fres * along * dust * uOpacity;
   gl_FragColor = vec4(uColor * a, a);
@@ -252,7 +252,7 @@ export function skyMat(): ShaderMaterial {
     },
     vertexShader: `
 varying vec3 vDir;
-void main(){ vDir = (modelMatrix * vec4(position, 1.0)).xyz - cameraPosition; vec4 p = projectionMatrix * modelViewMatrix * vec4(position,1.0); gl_Position = p.xyww; }`,
+void main(){ vDir = (modelMatrix * vec4(position, 1.0)).xyz - cameraPosition; vec4 p = projectionMatrix * modelViewMatrix * vec4(position,1.0); gl_Position = vec4(p.xy, p.w * 0.99999, p.w); }`,
     fragmentShader: `
 uniform vec3 uTop; uniform vec3 uHorizon; uniform vec3 uHaze; uniform vec3 uSunDir; uniform vec3 uSunCol; uniform float uStars; uniform float uTime;
 varying vec3 vDir;
@@ -271,7 +271,7 @@ void main(){
     float tw = 0.6 + 0.4 * sin(uTime * (1.0 + s * 3.0) + s * 50.0);
     col += vec3(0.85, 0.9, 1.0) * step(0.9965, s) * tw * uStars * smoothstep(0.0, 0.1, y) * 1.6;
   }
-  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
 }`,
   });
 }

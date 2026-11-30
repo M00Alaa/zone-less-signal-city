@@ -124,6 +124,11 @@ export class CityCanvas {
               document.documentElement.classList.toggle('city-pointer', i >= 0);
             },
             onProgress: (p) => this.state.progress.set(Math.max(0.05, p)),
+            onFail: () => {
+              this.state.live.set(false);
+              this.state.progress.set(-1);
+              document.documentElement.classList.remove('city-live', 'city-pointer', 'city-explore');
+            },
           });
         } catch {
           this.state.progress.set(-1);
