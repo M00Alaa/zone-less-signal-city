@@ -886,11 +886,18 @@ app-city-canvas { position: absolute; inset: 0; display: block; }
   position: absolute; inset: 0; width: 100%; height: 100%; display: block;
   opacity: 0; transition: opacity 1.2s var(--ease);
 }
-.city-stage.is-live .city-canvas { opacity: 1; }
+/* 0.999, not 1: an opaque, fully-uncovered WebGL canvas gets promoted by Edge/Chrome on Windows to a
+   DirectComposition overlay. Where nothing is drawn on top of it, missed overlay presents showed as
+   single black frames (a clean rectangle exactly where no page layer covers the canvas). A non-1 opacity
+   keeps the canvas a normally composited quad everywhere. */
+.city-stage.is-live .city-canvas { opacity: 0.999; }
 .city-stage.is-live .city-poster { opacity: 0; }
 .city-scrim {
   position: absolute; inset: 0;
+  /* the faint flat tint makes this layer cover the whole canvas (no transparent tiles), so the compositor
+     never treats any part of the canvas as an uncovered overlay region */
   background:
+    linear-gradient(rgb(var(--bg-rgb) / 0.02), rgb(var(--bg-rgb) / 0.02)),
     linear-gradient(180deg, rgb(var(--bg-rgb) / 0.55) 0, transparent 120px),
     linear-gradient(0deg, rgb(var(--bg-rgb) / 0.35) 0, transparent 140px);
 }

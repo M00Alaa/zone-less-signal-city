@@ -311,6 +311,7 @@ export class CityEngine {
   private last = 0;
   private readonly frameBudget: number;
   private explore = false;
+  private sized = false;
   private readonly orbit = { az: 0, el: 0.5, dist: 80, tgt: new Vector3() };
 
   private readonly raycaster = new Raycaster();
@@ -492,8 +493,14 @@ export class CityEngine {
   }
 
   resize(w: number, h: number): void {
-    this.width = Math.max(1, w);
-    this.height = Math.max(1, h);
+    w = Math.max(1, Math.round(w));
+    h = Math.max(1, Math.round(h));
+    // Resizing clears the drawing buffer: only do it when the integer size really changed, and redraw
+    // in the same task (ResizeObserver runs after rAF, before paint) so a cleared buffer is never shown.
+    if (w === this.width && h === this.height && this.sized) return;
+    this.sized = true;
+    this.width = w;
+    this.height = h;
     this.renderer.setSize(this.width, this.height, false);
     this.composer?.setSize(this.width, this.height, false);
     const aspect = this.width / this.height;
@@ -504,6 +511,13 @@ export class CityEngine {
     const scale = (this.height * pr) / (2 * Math.tan((this.camera.fov * DEG) / 2));
     for (const g of this.glowSets) (g.material as ShaderMaterial).uniforms['uScale'].value = scale;
     this.keysDirty = true;
+    if (this.frames > 0 && !this.failed) {
+      try {
+        this.frame(0, performance.now() / 1000);
+      } catch {
+        /* the next loop frame reports errors */
+      }
+    }
   }
 
   start(): void {
