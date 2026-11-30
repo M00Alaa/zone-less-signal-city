@@ -130,6 +130,11 @@ vSeed = fract(sin(dot(cityOrg, vec2(12.9898, 78.233))) * 43758.5453);
       );
     s.fragmentShader = s.fragmentShader
       .replace(
+        '#include <dithering_fragment>',
+        `#include <dithering_fragment>
+gl_FragColor = (gl_FragColor == gl_FragColor) ? clamp(gl_FragColor, vec4(0.0), vec4(64.0)) : vec4(0.0, 0.0, 0.0, 1.0);`,
+      )
+      .replace(
         '#include <common>',
         `#include <common>
 uniform float uNight;
@@ -201,7 +206,7 @@ roughnessFactor = mix(roughnessFactor, 0.25, cityWin);
       );
     }
   };
-  m.customProgramCacheKey = () => `city2-${lite ? 'l' : 's'}-${opts.windows ? 1 : 0}${opts.glass ? 1 : 0}${opts.rise ? 1 : 0}${opts.vertexColors ? 1 : 0}`;
+  m.customProgramCacheKey = () => `city3-${lite ? 'l' : 's'}-${opts.windows ? 1 : 0}${opts.glass ? 1 : 0}${opts.rise ? 1 : 0}${opts.vertexColors ? 1 : 0}`;
   return m;
 }
 
@@ -226,6 +231,7 @@ void main(){
   float dust = 0.85 + 0.15 * sin(vUv.y * 40.0 - uTime * 1.5 + vUv.x * 12.0);
   float a = fres * along * dust * uOpacity;
   gl_FragColor = vec4(uColor * a, a);
+  gl_FragColor = (gl_FragColor == gl_FragColor) ? clamp(gl_FragColor, vec4(0.0), vec4(64.0)) : vec4(0.0, 0.0, 0.0, gl_FragColor.a == gl_FragColor.a ? gl_FragColor.a : 0.0);
 }`,
     transparent: true,
     depthWrite: false,
@@ -273,6 +279,7 @@ void main(){
     col += vec3(0.85, 0.9, 1.0) * step(0.9965, s) * tw * uStars * smoothstep(0.0, 0.1, y) * 1.6;
   }
   gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
+  gl_FragColor = (gl_FragColor == gl_FragColor) ? clamp(gl_FragColor, vec4(0.0), vec4(64.0)) : vec4(0.0, 0.0, 0.0, gl_FragColor.a == gl_FragColor.a ? gl_FragColor.a : 0.0);
 }`,
   });
 }
@@ -317,6 +324,7 @@ void main(){
   col += vec3(1.0, 0.92, 0.78) * pow(waves, 10.0) * (1.0 - uNight) * 2.2;
   float fogF = 1.0 - exp(-fogDensity * fogDensity * vFogDepth * vFogDepth);
   gl_FragColor = vec4(mix(col, fogColor, fogF), 1.0);
+  gl_FragColor = (gl_FragColor == gl_FragColor) ? clamp(gl_FragColor, vec4(0.0), vec4(64.0)) : vec4(0.0, 0.0, 0.0, gl_FragColor.a == gl_FragColor.a ? gl_FragColor.a : 0.0);
 }`,
   });
 }

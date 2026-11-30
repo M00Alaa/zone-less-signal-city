@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, afterNextRe
 import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import Lenis from 'lenis';
-import { CityEngine, Side, Tier } from './engine';
+import { CityDebug, CityEngine, DEBUG_KEYS, Side, Tier } from './engine';
 import { CityAudio } from './audio';
 import { CityState } from './city-state';
 import { I18n } from '../core/i18n.service';
@@ -376,6 +376,8 @@ export class CityCanvas {
         document.addEventListener('visibilitychange', vis);
         cleanups.push(() => document.removeEventListener('visibilitychange', vis));
 
+        if (new URLSearchParams(location.search).get('debug') === '1') cleanups.push(debugPanel(engine));
+
         engine.renderOnce();
         engine.start();
         requestAnimationFrame(() => {
@@ -386,4 +388,52 @@ export class CityCanvas {
       })();
     });
   }
+}
+
+/** ?debug=1: live render toggles (mirrored into the URL as ?off=...) and an fps readout. */
+function debugPanel(engine: CityEngine): () => void {
+  const labels: Record<keyof CityDebug, string> = {
+    bloom: 'Bloom',
+    fxaa: 'FXAA',
+    shadows: 'Shadows',
+    offset: 'View-offset framing',
+    atmos: 'Fog / beams / glow points',
+    tilt: 'Tilt-shift blur',
+    pr1: 'Pixel ratio 1 (on = forced 1)',
+    raw: 'Raw render, no composer (on = raw)',
+  };
+  const el = document.createElement('div');
+  el.setAttribute('dir', 'ltr');
+  el.style.cssText =
+    'position:fixed;z-index:9999;right:12px;top:84px;padding:10px 12px;background:rgba(5,6,15,.88);color:#e8ecff;' +
+    'font:12px/1.5 ui-monospace,monospace;border:1px solid rgba(95,244,255,.4);border-radius:8px;pointer-events:auto;min-width:230px';
+  const fps = document.createElement('div');
+  fps.style.cssText = 'color:#5ff4ff;margin-bottom:6px;font-weight:700';
+  el.appendChild(fps);
+  const write = () => {
+    const u = new URL(location.href);
+    const off = DEBUG_KEYS.filter((k) => (k === 'pr1' || k === 'raw' ? engine.dbg[k] : !engine.dbg[k]));
+    if (off.length) u.searchParams.set('off', off.join(','));
+    else u.searchParams.delete('off');
+    history.replaceState(history.state, '', u.toString());
+  };
+  for (const k of DEBUG_KEYS) {
+    const row = document.createElement('label');
+    row.style.cssText = 'display:flex;gap:8px;align-items:center;cursor:pointer';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = engine.dbg[k];
+    cb.addEventListener('change', () => {
+      engine.setDebug({ [k]: cb.checked });
+      write();
+    });
+    row.append(cb, document.createTextNode(labels[k]));
+    el.appendChild(row);
+  }
+  document.body.appendChild(el);
+  const t = setInterval(() => (fps.textContent = `${engine.fps} fps · ${engine.renderInfo()}`), 500);
+  return () => {
+    clearInterval(t);
+    el.remove();
+  };
 }

@@ -142,6 +142,19 @@ interface Car {
   lane: number;
 }
 
+/** Live render toggles for the ?debug=1 panel (true = feature on). */
+export interface CityDebug {
+  bloom: boolean;
+  fxaa: boolean;
+  shadows: boolean;
+  offset: boolean;
+  atmos: boolean;
+  tilt: boolean;
+  pr1: boolean;
+  raw: boolean;
+}
+export const DEBUG_KEYS: (keyof CityDebug)[] = ['bloom', 'fxaa', 'shadows', 'offset', 'atmos', 'tilt', 'pr1', 'raw'];
+
 type GlowSpec = { p: [number, number, number]; c: number; s: number; blink?: number; day?: number };
 
 /** Instanced soft glow points (lamps, lanterns, aviation lights) with optional blinking. */
@@ -178,7 +191,12 @@ void main(){
   float b = aBlink > 0.0 ? step(0.55, fract(uTime * 0.6 + aBlink)) : 1.0;
   vA = b * mix(aDay, 1.0, uNight);
   vC = aColor;
-  gl_PointSize = aSize * uScale / -mv.z;
+  // Points at/behind the camera plane gave an infinite or negative size. ANGLE (Chrome, Edge AND Firefox on
+  // Windows) emulates points as quads, so one such point became a huge screen-aligned square of NaN/black
+  // covering a whole side of the canvas for a frame. Cull them and cap the size.
+  float dz = -mv.z;
+  if (dz < 1.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vA = 0.0; vC = vec3(0.0); return; }
+  gl_PointSize = clamp(aSize * uScale / dz, 0.0, 96.0);
   gl_Position = projectionMatrix * mv;
 }`,
     fragmentShader: `
@@ -187,6 +205,7 @@ varying vec3 vC; varying float vA;
 void main(){
   float t = texture2D(uMap, gl_PointCoord).r;
   gl_FragColor = vec4(vC * t * vA * uGain, 1.0);
+  gl_FragColor = (gl_FragColor == gl_FragColor) ? clamp(gl_FragColor, vec4(0.0), vec4(64.0)) : vec4(0.0, 0.0, 0.0, gl_FragColor.a == gl_FragColor.a ? gl_FragColor.a : 0.0);
 }`,
     transparent: true,
     depthWrite: false,
@@ -211,6 +230,7 @@ uniform vec3 uColor; uniform float uOpacity; uniform float uNight; varying vec2 
 void main(){
   float a = pow(vUv.x, 2.2) * (1.0 - pow(abs(vUv.y - 0.5) * 2.0, 2.0)) * uOpacity * uNight;
   gl_FragColor = vec4(uColor * a, a);
+  gl_FragColor = (gl_FragColor == gl_FragColor) ? clamp(gl_FragColor, vec4(0.0), vec4(64.0)) : vec4(0.0, 0.0, 0.0, gl_FragColor.a == gl_FragColor.a ? gl_FragColor.a : 0.0);
 }`,
     transparent: true,
     depthWrite: false,
@@ -311,6 +331,12 @@ export class CityEngine {
   private last = 0;
   private readonly frameBudget: number;
   private explore = false;
+  dbg: CityDebug = { bloom: true, fxaa: true, shadows: true, offset: true, atmos: true, tilt: true, pr1: false, raw: false };
+  fps = 0;
+  private fpsN = 0;
+  private fpsT = 0;
+  private dprCap = 1.5;
+  private hasShadowTier = false;
   private sized = false;
   private readonly orbit = { az: 0, el: 0.5, dist: 80, tgt: new Vector3() };
 
@@ -335,13 +361,23 @@ export class CityEngine {
     this.playIntro = opts.intro !== false;
     this.fx = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('fx') ?? '' : '';
 
-    this.renderer = new WebGLRenderer({ canvas: opts.canvas, antialias: this.lite, alpha: false, powerPreference: 'high-performance', stencil: false });
-    const dprCap = opts.tier === 'high' ? 1.5 : 1.25;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
+    this.renderer = new WebGLRenderer({ canvas: opts.canvas, antialias: this.lite, alpha: true, premultipliedAlpha: true, preserveDrawingBuffer: true, powerPreference: 'default', stencil: false });
+    this.dprCap = opts.tier === 'high' ? 1.5 : 1.25;
+    this.renderer.setClearColor(0x05060f, 1);
+    if (typeof location !== 'undefined') {
+      const q = new URLSearchParams(location.search);
+      const off = (q.get('off') ?? '').split(',');
+      for (const k of DEBUG_KEYS) if (off.includes(k)) this.dbg[k] = k === 'pr1' || k === 'raw' ? true : false;
+      if (this.fx.includes('noshadow')) this.dbg.shadows = false;
+      if (this.fx.includes('notilt')) this.dbg.tilt = false;
+      if (this.fx.includes('noaa')) this.dbg.fxaa = false;
+    }
+    this.renderer.setPixelRatio(this.dbg.pr1 ? 1 : Math.min(window.devicePixelRatio || 1, this.dprCap));
     this.renderer.outputColorSpace = SRGBColorSpace;
     this.renderer.toneMapping = this.lite ? ACESFilmicToneMapping : NoToneMapping;
-    if (opts.tier === 'high' && !this.fx.includes('noshadow')) {
-      this.renderer.shadowMap.enabled = true;
+    this.hasShadowTier = opts.tier === 'high';
+    if (this.hasShadowTier) {
+      this.renderer.shadowMap.enabled = this.dbg.shadows;
       this.renderer.shadowMap.type = PCFShadowMap;
     }
     opts.canvas.addEventListener('webglcontextlost', (e) => {
@@ -357,8 +393,8 @@ export class CityEngine {
     }
     this.scene.fog = this.fog;
     this.scene.add(this.hemi, this.key, this.key.target);
-    if (opts.tier === 'high' && !this.fx.includes('noshadow')) {
-      this.key.castShadow = true;
+    if (this.hasShadowTier) {
+      this.key.castShadow = this.dbg.shadows;
       this.key.shadow.mapSize.set(2048, 2048);
       this.key.shadow.bias = -0.0006;
       this.key.shadow.normalBias = 0.03;
@@ -490,6 +526,62 @@ export class CityEngine {
       this.opts.onHover?.(best);
     }
     return best;
+  }
+
+  private beamMeshes: Object3D[] = [];
+
+  renderInfo(): string {
+    const gl = this.renderer.getContext();
+    return `${gl.drawingBufferWidth}x${gl.drawingBufferHeight} @${this.renderer.getPixelRatio()}${this.postDropped ? ' (post dropped)' : ''}`;
+  }
+
+  /** Applies ?debug=1 panel toggles live. */
+  setDebug(next: Partial<CityDebug>): void {
+    const prev = { ...this.dbg };
+    Object.assign(this.dbg, next);
+    const d = this.dbg;
+    if (prev.bloom !== d.bloom || prev.fxaa !== d.fxaa || prev.tilt !== d.tilt) {
+      if (this.composer && !this.postDropped) {
+        this.composer.dispose();
+        this.composer = undefined;
+        this.tilt = undefined;
+        this.buildPost();
+      }
+    }
+    let recompile = false;
+    if (prev.shadows !== d.shadows && this.hasShadowTier) {
+      this.renderer.shadowMap.enabled = d.shadows;
+      this.key.castShadow = d.shadows;
+      recompile = true;
+    }
+    if (prev.atmos !== d.atmos) {
+      this.scene.fog = d.atmos ? this.fog : null;
+      recompile = true;
+      if (!d.atmos) {
+        const mats = new Set(this.beams.map((b) => b.mat as Material));
+        this.beamMeshes = [];
+        this.scene.traverse((o) => {
+          const m = (o as Mesh).material as Material | undefined;
+          if (m && mats.has(m)) this.beamMeshes.push(o);
+        });
+      } else {
+        for (const m of this.beamMeshes) m.visible = true;
+        for (const g of this.glowSets) g.visible = true;
+        this.beamMeshes = [];
+      }
+    }
+    if (prev.raw !== d.raw) this.renderer.toneMapping = d.raw || this.lite || this.postDropped ? ACESFilmicToneMapping : NoToneMapping;
+    if (recompile)
+      this.scene.traverse((o) => {
+        const m = (o as Mesh).material as Material | Material[] | undefined;
+        if (Array.isArray(m)) m.forEach((x) => (x.needsUpdate = true));
+        else if (m) m.needsUpdate = true;
+      });
+    if (prev.pr1 !== d.pr1) {
+      this.renderer.setPixelRatio(d.pr1 ? 1 : Math.min(window.devicePixelRatio || 1, this.dprCap));
+      this.sized = false;
+      this.resize(this.width, this.height);
+    }
   }
 
   resize(w: number, h: number): void {
@@ -1475,7 +1567,7 @@ export class CityEngine {
     composer.addPass(new RenderPass(this.scene, this.camera));
     composer.addPass(new EffectPass(this.camera, new SanitizeEffect()));
     this.bloom = new BloomEffect({ mipmapBlur: true, luminanceThreshold: 0.9, luminanceSmoothing: 0.25, intensity: 1.0, radius: 0.68, levels: high ? 7 : 5 });
-    if (high && !this.fx.includes('notilt')) {
+    if (high && this.dbg.tilt) {
       this.tilt = new TiltShiftEffect({ focusArea: 0.72, feather: 0.3, offset: 0.02, kernelSize: KernelSize.SMALL, resolutionScale: 0.5 });
       composer.addPass(new EffectPass(this.camera, this.tilt));
     }
@@ -1483,8 +1575,10 @@ export class CityEngine {
     const vignette = new VignetteEffect({ offset: 0.32, darkness: 0.58 });
     const noise = new NoiseEffect({ premultiply: true, blendFunction: BlendFunction.SCREEN });
     noise.blendMode.opacity.value = 0.045;
-    composer.addPass(new EffectPass(this.camera, this.bloom, tone, vignette, noise));
-    if (high && !this.fx.includes('noaa')) composer.addPass(new EffectPass(this.camera, new FXAAEffect()));
+    // SanitizeEffect last again: no NaN/Inf/negative ever reaches FXAA or the screen, and alpha is forced to 1.
+    const fin = this.dbg.bloom ? [this.bloom, tone, vignette, noise, new SanitizeEffect()] : [tone, vignette, noise, new SanitizeEffect()];
+    composer.addPass(new EffectPass(this.camera, ...fin));
+    if (high && this.dbg.fxaa) composer.addPass(new EffectPass(this.camera, new FXAAEffect()));
     composer.setSize(this.width, this.height, false);
     this.composer = composer;
   }
@@ -1525,9 +1619,23 @@ export class CityEngine {
     this.updateLots(dt, time);
     this.updateCars(dt);
     this.updateFx(dt, time);
-    if (this.composer) this.composer.render(dt);
+    if (!this.dbg.atmos) {
+      for (const m of this.searchlights) m.visible = false;
+      for (const m of this.showBeams) m.visible = false;
+      for (const g of this.glowSets) g.visible = false;
+      for (const m of this.beamMeshes) m.visible = false;
+      this.activeBeam.visible = false;
+    }
+    if (this.composer && !this.dbg.raw) this.composer.render(dt);
     else this.renderer.render(this.scene, this.camera);
     this.frames++;
+    this.fpsN++;
+    const nowMs = performance.now();
+    if (nowMs - this.fpsT > 500) {
+      this.fps = Math.round((this.fpsN * 1000) / (nowMs - this.fpsT));
+      this.fpsN = 0;
+      this.fpsT = nowMs;
+    }
     if (this.frames === 40 || (this.frames === 80 && this.postDropped)) this.checkHealth();
   }
 
@@ -1635,7 +1743,7 @@ export class CityEngine {
     this.settle = this.camPos.distanceTo(pos) + Math.abs(this.u - this.uTarget) * 10 + Math.abs(this.camSX - sx) * 50;
     this.camera.position.copy(this.camPos);
     this.camera.lookAt(this.camTgt);
-    if (Math.abs(this.camSX) > 0.001 || Math.abs(this.camSY) > 0.001) {
+    if (this.dbg.offset && (Math.abs(this.camSX) > 0.001 || Math.abs(this.camSY) > 0.001)) {
       this.camera.setViewOffset(this.width, this.height, -this.camSX * this.width, this.camSY * this.height, this.width, this.height);
     } else if (this.camera.view?.enabled) this.camera.clearViewOffset();
     if (this.tilt) {
