@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en" dir="ltr" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <title>Mohamed Alaa — Angular Frontend Developer (Remote, UTC+2)</title>
+  <base href="/">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Angular frontend developer with 3+ years in production (Angular 12 to the latest release). SaaS and enterprise frontends, built from scratch or rebuilt. Based in Cairo, available now for remote roles.">
+  <meta name="author" content="Mohamed Alaa">
+  <meta name="theme-color" content="#060b18">
+  <meta name="color-scheme" content="dark light">
+
+  <meta property="og:site_name" content="Mohamed Alaa — Angular Frontend Developer">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Mohamed Alaa, Angular Frontend Developer. Available for remote roles.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:creator" content="@MoAlaa03">
+
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/site.webmanifest">
+
+  <link rel="preload" href="/fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/manrope.woff2" as="font" type="font/woff2" crossorigin>
+
+  <script>
+    /* Runs before first paint: theme, language, motion + first-visit intro. Tiny, no dependencies. */
+    (function () {
+      var d = document.documentElement, ls = null, reduce = false, seen = true;
+      try { ls = window.localStorage; } catch (e) {}
+      var get = function (k) { try { return ls && ls.getItem(k); } catch (e) { return null; } };
+      /* Language: the URL decides (/ar = Arabic). A saved choice that differs redirects once. */
+      var path = location.pathname, isAr = /^\/ar(\/|$)/.test(path), want = get('zl:lang');
+      if (want === 'ar' && !isAr) { location.replace('/ar' + (path === '/' ? '' : path) + location.search + location.hash); }
+      else if (want === 'en' && isAr) { location.replace((path.replace(/^\/ar/, '') || '/') + location.search + location.hash); }
+      d.lang = isAr ? 'ar' : 'en';
+      d.dir = isAr ? 'rtl' : 'ltr';
+      /* Theme: dark by default, light if chosen before. */
+      var theme = get('zl:theme') === 'light' ? 'light' : 'dark';
+      d.setAttribute('data-theme', theme);
+      d.style.colorScheme = theme;
+      if (theme === 'light') { var m = document.querySelector('meta[name="theme-color"]'); if (m) m.content = '#f5f7fb'; }
+      try { reduce = matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
+      seen = !ls || get('zl:intro') === '1';
+      if (!seen) { try { ls.setItem('zl:intro', '1'); } catch (e) {} }
+      d.classList.add('js');
+      if (!reduce) d.classList.add('motion');
+      if (!reduce && !seen) {
+        d.classList.add('intro');
+        var end = function () { d.classList.add('intro-done'); };
+        setTimeout(end, 950);
+        addEventListener('keydown', end, { once: true });
+        addEventListener('pointerdown', end, { once: true });
+      }
+    })();
+  </script>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Person",
+    "name": "Mohamed Alaa",
+    "jobTitle": "Angular Frontend Developer",
+    "description": "Angular frontend developer building SaaS and enterprise frontends. 3+ years in production, Angular 12 through the latest release.",
+    "url": "https://zone-less-signal-city.vercel.app/",
+    "image": "https://zone-less-signal-city.vercel.app/og-image.png",
+    "email": "mailto:mohamedalaa.ng@gmail.com",
+    "address": { "@type": "PostalAddress", "addressLocality": "Cairo", "addressCountry": "EG" },
+    "worksFor": { "@type": "Organization", "name": "Amasi Tech", "url": "https://www.amasi.tech/" },
+    "alumniOf": { "@type": "CollegeOrUniversity", "name": "Menoufia University" },
+    "knowsAbout": ["Angular", "TypeScript", "RxJS", "Angular Signals", "NgRx", "Angular SSR", "RTL / i18n", "SaaS dashboards"],
+    "knowsLanguage": ["en", "ar"],
+    "sameAs": [
+      "https://www.linkedin.com/in/mohamed-alaa-8a386923b/",
+      "https://github.com/M00Alaa",
+      "https://x.com/MoAlaa03"
+    ]
+  }
+  </script>
+</head>
+<body>
+  <!-- First-visit intro: ~0.9s "compile" that collapses into the hero. Skippable (any key / click),
+       never shown again after the first visit, never shown with prefers-reduced-motion. Pure CSS. -->
+  <div class="boot" aria-hidden="true" dir="ltr">
+    <div class="boot__inner">
+      <p class="boot__line"><span class="boot__ok">$</span> ng build --configuration=production</p>
+      <p class="boot__line">✓ zone.js <span class="boot__dim">not found (by design)</span></p>
+      <p class="boot__line">✓ signals <span class="boot__dim">wired</span> · ✓ ssr <span class="boot__dim">prerendered</span></p>
+      <p class="boot__line">✓ zones <span class="boot__dim">removed · streets lit</span></p>
+      <p class="boot__line boot__line--go">→ lighting up signal-city<span class="boot__caret"></span></p>
+      <span class="boot__skip">press any key to skip</span>
+    </div>
+  </div>
+  <app-root></app-root>
+</body>
+</html>

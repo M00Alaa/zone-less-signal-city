@@ -1,0 +1,38 @@
+{
+  "name": "zone-less-signal-city",
+  "version": "0.0.0",
+  "scripts": {
+    "ng": "ng",
+    "prebuild": "node scripts/generate-seo-files.mjs",
+    "build": "ng build",
+    "postbuild": "node -e \"require('fs').copyFileSync('dist/zone-less/browser/404/index.html','dist/zone-less/browser/404.html')\"",
+    "start": "ng serve",
+    "watch": "ng build --watch --configuration development",
+    "serve:static": "npx --yes serve@14 dist/zone-less/browser -l 4200"
+  },
+  "private": true,
+  "packageManager": "npm@11.21.1",
+  "dependencies": {
+    "@angular/common": "^22.3.0",
+    "@angular/compiler": "^22.3.0",
+    "@angular/core": "^22.3.0",
+    "@angular/forms": "^22.3.0",
+    "@angular/platform-browser": "^22.3.0",
+    "@angular/platform-server": "^22.3.0",
+    "@angular/router": "^22.3.0",
+    "@angular/ssr": "^22.3.0",
+    "gsap": "^3.15.1",
+    "rxjs": "~7.8.0",
+    "three": "^0.187.0",
+    "tslib": "^2.3.0"
+  },
+  "devDependencies": {
+    "@angular/build": "^22.3.0",
+    "@angular/cli": "^22.3.0",
+    "@angular/compiler-cli": "^22.3.0",
+    "@types/node": "^22.12.0",
+    "@types/three": "^0.187.0",
+    "prettier": "^3.8.1",
+    "typescript": "~6.0.2"
+  }
+}

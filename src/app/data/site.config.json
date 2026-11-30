@@ -1,0 +1,9 @@
+{
+  "siteUrl": "https://zone-less-signal-city.vercel.app",
+  "contactForm": {
+    "endpoint": "https://api.web3forms.com/submit",
+    "accessKey": "80257cf3-19d6-4587-a864-3dbec3e08165",
+    "subject": "New message from zone-less portfolio (Signal City)"
+  },
+  "routes": ["/", "/work", "/work/vult", "/work/mawhoob", "/work/el-eshaam", "/experience", "/skills", "/about", "/contact"]
+}

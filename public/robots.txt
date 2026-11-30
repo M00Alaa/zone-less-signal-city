@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://zone-less-signal-city.vercel.app/sitemap.xml
