@@ -1,12 +1,20 @@
 import { Injectable, signal } from '@angular/core';
 
-/** Tiny shared state between the prerendered page, the HUD and the (lazy) 3D scene. */
+/** Shared state between the page text (always there) and the lazily loaded 3D city. */
 @Injectable({ providedIn: 'root' })
 export class CityState {
-  /** Project stop currently centred in the viewport (-1 = hero / outro). */
+  /** Project index whose stop is in the middle of the viewport (-1: none). */
   readonly active = signal(-1);
-  /** Project building under the pointer in the 3D scene (-1 = none). */
+  /** Project index under the pointer in the 3D city (-1: none). */
   readonly hover = signal(-1);
-  /** True once the WebGL city has rendered its first frame. */
+  /** The 3D city is on screen. */
   readonly live = signal(false);
+  /** 0..1 while the city is being built (shown as a small loader). */
+  readonly progress = signal(-1);
+  /** Ambient sound (off by default). */
+  readonly sound = signal(false);
+  /** Free-look explore mode. */
+  readonly explore = signal(false);
+  /** Smooth scroll provided by the 3D layer (Lenis) once it is loaded. */
+  scrollTo?: (el: HTMLElement, block: 'center' | 'start') => void;
 }

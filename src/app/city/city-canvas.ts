@@ -1,7 +1,9 @@
 import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, afterNextRender, effect, inject, viewChild } from '@angular/core';
 import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
+import Lenis from 'lenis';
 import { CityEngine, Side, Tier } from './engine';
+import { CityAudio } from './audio';
 import { CityState } from './city-state';
 import { I18n } from '../core/i18n.service';
 import { ThemeService } from '../core/theme.service';
@@ -21,6 +23,8 @@ export class CityCanvas {
   private readonly i18n = inject(I18n);
   private readonly theme = inject(ThemeService);
   private engine?: CityEngine;
+  private audio?: CityAudio;
+  private lenis?: Lenis;
 
   constructor() {
     const destroyRef = inject(DestroyRef);
@@ -30,10 +34,28 @@ export class CityCanvas {
     effect(() => {
       const t = this.theme.theme();
       this.engine?.setTheme(t);
+      this.audio?.setDay(t === 'light');
     });
+    let lastActive = -1;
     effect(() => {
       const a = this.state.active();
       this.engine?.setActive(a);
+      if (a >= 0 && a !== lastActive) this.audio?.ping(a);
+      lastActive = a;
+    });
+    effect(() => {
+      const on = this.state.sound();
+      if (on) {
+        this.audio ??= new CityAudio();
+        void this.audio.start();
+      } else this.audio?.stop();
+    });
+    effect(() => {
+      const on = this.state.explore();
+      this.engine?.setExplore(on);
+      document.documentElement.classList.toggle('city-explore', on);
+      if (on) this.lenis?.stop();
+      else this.lenis?.start();
     });
 
     afterNextRender(() => {
@@ -44,14 +66,20 @@ export class CityCanvas {
         cleanups.forEach((f) => f());
         this.engine?.dispose();
         this.engine = undefined;
+        this.audio?.dispose();
+        this.lenis?.destroy();
+        this.state.scrollTo = undefined;
         this.state.live.set(false);
         this.state.hover.set(-1);
-        document.documentElement.classList.remove('city-pointer');
+        this.state.explore.set(false);
+        this.state.sound.set(false);
+        this.state.progress.set(-1);
+        document.documentElement.classList.remove('city-pointer', 'city-explore', 'city-live');
       });
 
       void (async () => {
         const lang = this.i18n.lang();
-        // Signs are drawn on canvases: make sure the brand fonts are ready first (bounded wait).
+        this.state.progress.set(0.02);
         try {
           await Promise.race([
             Promise.all([
@@ -68,8 +96,17 @@ export class CityCanvas {
 
         const nav = navigator as Nav;
         const coarse = matchMedia('(pointer: coarse)').matches;
-        const lowEnd = (nav.hardwareConcurrency || 8) <= 4 || (nav.deviceMemory ?? 8) <= 4;
-        const tier: Tier = coarse || innerWidth < 760 || lowEnd ? 'low' : 'high';
+        const cores = nav.hardwareConcurrency || 8;
+        const mem = nav.deviceMemory ?? 8;
+        const gl2 = !!document.createElement('canvas').getContext('webgl2');
+        const small = innerWidth < 760;
+        let tier: Tier;
+        if (!gl2 || cores <= 2 || mem <= 2) tier = 'lite';
+        else if (coarse || small) tier = cores >= 6 && mem >= 4 ? 'low' : 'lite';
+        else tier = cores <= 4 || mem <= 4 ? 'low' : 'high';
+        const forced = new URLSearchParams(location.search).get('tier');
+        if (forced === 'high' || forced === 'low' || forced === 'lite') tier = forced;
+
         const canvas = this.cv().nativeElement;
         let engine: CityEngine;
         try {
@@ -78,18 +115,21 @@ export class CityCanvas {
             lang,
             theme: this.theme.theme(),
             tier,
-            projects: PROJECTS.map((p) => ({ slug: p.slug, name: p.name[lang] })),
+            projects: PROJECTS.map((p) => ({ slug: p.slug, name: p.name[lang], image: p.image })),
             heroSign: [PROFILE.name.en, PROFILE.name.ar],
             // Phones show a poster first; don't make its buildings vanish and regrow.
-            intro: !(innerWidth < 760),
+            intro: !small && !location.search.includes('nointro'),
             onHover: (i) => {
               this.state.hover.set(i);
               document.documentElement.classList.toggle('city-pointer', i >= 0);
             },
+            onProgress: (p) => this.state.progress.set(Math.max(0.05, p)),
           });
         } catch {
+          this.state.progress.set(-1);
           return; // WebGL unavailable: the poster stays.
         }
+        engine.resize(host.clientWidth || innerWidth, host.clientHeight || innerHeight);
         await engine.init();
         if (disposed) {
           engine.dispose();
@@ -98,6 +138,7 @@ export class CityCanvas {
         this.engine = engine;
         if (location.search.includes('city')) (window as unknown as { __city: CityEngine }).__city = engine;
         engine.setActive(this.state.active());
+        engine.setTheme(this.theme.theme());
 
         const size = () => engine.resize(host.clientWidth, host.clientHeight);
         size();
@@ -105,8 +146,22 @@ export class CityCanvas {
         ro.observe(host);
         cleanups.push(() => ro.disconnect());
 
-        // Scroll -> camera path. Stops dwell for a moment so the card can be read.
+        // Smooth, weighted scrolling (wheel / trackpad; touch stays native).
         gsap.registerPlugin(ScrollTrigger);
+        const lenis = new Lenis({ lerp: 0.085, smoothWheel: true, wheelMultiplier: 0.9 });
+        this.lenis = lenis;
+        lenis.on('scroll', ScrollTrigger.update);
+        const tick = (t: number) => lenis.raf(t * 1000);
+        gsap.ticker.add(tick);
+        gsap.ticker.lagSmoothing(0);
+        cleanups.push(() => gsap.ticker.remove(tick));
+        this.state.scrollTo = (el, block) => {
+          const offset = block === 'center' ? -(innerHeight - el.offsetHeight) / 2 : -72;
+          lenis.scrollTo(el, { offset, duration: 1.9, easing: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2) });
+        };
+        if (this.state.explore()) lenis.stop();
+
+        // Scroll -> camera path. Stops dwell for a moment so the card can be read.
         let keys: { y: number; u: number }[] = [];
         const layout = () => {
           const vh = innerHeight;
@@ -157,14 +212,22 @@ export class CityCanvas {
         cleanups.push(() => st.kill());
         ScrollTrigger.refresh();
 
-        // Desktop: hover raises a building, click drives to its stop. Pointer also adds a little parallax.
-        if (matchMedia('(hover: hover) and (pointer: fine)').matches) {
+        const fine = matchMedia('(hover: hover) and (pointer: fine)').matches;
+        const blocked = (t: EventTarget | null) =>
+          !!(t as HTMLElement | null)?.closest?.('a, button, input, textarea, label, .c-card, .c-hero__copy, .site-header, .c-hud, .c-ctrl, .site-footer, .card, .c-panel');
+        const goTo = (i: number) => {
+          const el = document.getElementById(`stop-${PROJECTS[i].slug}`);
+          if (!el) return;
+          if (this.state.scrollTo) this.state.scrollTo(el, 'center');
+          else el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        };
+
+        // Desktop: hover lights a building up, click drives to its stop; the pointer adds parallax.
+        if (fine) {
           let pending = false;
           let lx = 0;
           let ly = 0;
           let lt: EventTarget | null = null;
-          const blocked = (t: EventTarget | null) =>
-            !!(t as HTMLElement | null)?.closest?.('a, button, input, textarea, label, .c-card, .c-hero__copy, .site-header, .c-hud, .site-footer, .card');
           const move = (e: PointerEvent) => {
             lx = e.clientX;
             ly = e.clientY;
@@ -175,8 +238,8 @@ export class CityCanvas {
               pending = false;
               const nx = (lx / innerWidth) * 2 - 1;
               const ny = -(ly / innerHeight) * 2 + 1;
-              engine.setPointer(nx, ny);
-              if (blocked(lt)) {
+              if (!this.state.explore()) engine.setPointer(nx, ny);
+              if (!this.state.explore() && blocked(lt)) {
                 if (this.state.hover() !== -1) engine.pick(-9, -9);
                 return;
               }
@@ -185,9 +248,8 @@ export class CityCanvas {
           };
           const click = (e: MouseEvent) => {
             const i = this.state.hover();
-            if (i < 0 || blocked(e.target)) return;
-            const el = document.getElementById(`stop-${PROJECTS[i].slug}`);
-            el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            if (i < 0 || this.state.explore() || blocked(e.target)) return;
+            goTo(i);
           };
           addEventListener('pointermove', move, { passive: true });
           addEventListener('click', click);
@@ -197,6 +259,80 @@ export class CityCanvas {
           });
         }
 
+        // Explore mode: drag to orbit, wheel / pinch to zoom, arrows to pan, Esc to leave.
+        const stage = host.closest<HTMLElement>('.city-stage') ?? host;
+        let drag: { x: number; y: number; id: number; moved: number } | null = null;
+        const touches = new Map<number, { x: number; y: number }>();
+        let pinch = 0;
+        const down = (e: PointerEvent) => {
+          if (!this.state.explore()) return;
+          touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          drag = { x: e.clientX, y: e.clientY, id: e.pointerId, moved: 0 };
+          stage.setPointerCapture?.(e.pointerId);
+        };
+        const dmove = (e: PointerEvent) => {
+          if (!this.state.explore() || !drag) return;
+          touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          if (touches.size === 2) {
+            const [a, b] = [...touches.values()];
+            const d = Math.hypot(a.x - b.x, a.y - b.y);
+            if (pinch) engine.zoomBy((pinch - d) * 4);
+            pinch = d;
+            return;
+          }
+          if (e.pointerId !== drag.id) return;
+          const dx = e.clientX - drag.x;
+          const dy = e.clientY - drag.y;
+          drag.moved += Math.abs(dx) + Math.abs(dy);
+          drag.x = e.clientX;
+          drag.y = e.clientY;
+          if (e.shiftKey) engine.panBy(dx, dy);
+          else engine.orbitBy(dx, dy);
+        };
+        const up = (e: PointerEvent) => {
+          touches.delete(e.pointerId);
+          if (touches.size < 2) pinch = 0;
+          if (drag && drag.id === e.pointerId) {
+            if (drag.moved < 6 && this.state.explore()) {
+              const i = engine.pick((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+              if (i >= 0) engine.focusLot(i);
+            }
+            drag = null;
+          }
+        };
+        const wheel = (e: WheelEvent) => {
+          if (!this.state.explore()) return;
+          e.preventDefault();
+          engine.zoomBy(e.deltaY);
+        };
+        const key = (e: KeyboardEvent) => {
+          if (!this.state.explore()) return;
+          const step = 40;
+          if (e.key === 'Escape') this.state.explore.set(false);
+          else if (e.key === 'ArrowLeft') engine.panBy(step, 0);
+          else if (e.key === 'ArrowRight') engine.panBy(-step, 0);
+          else if (e.key === 'ArrowUp') engine.panBy(0, step);
+          else if (e.key === 'ArrowDown') engine.panBy(0, -step);
+          else if (e.key === '+' || e.key === '=') engine.zoomBy(-200);
+          else if (e.key === '-') engine.zoomBy(200);
+          else return;
+          e.preventDefault();
+        };
+        stage.addEventListener('pointerdown', down);
+        stage.addEventListener('pointermove', dmove);
+        stage.addEventListener('pointerup', up);
+        stage.addEventListener('pointercancel', up);
+        addEventListener('wheel', wheel, { passive: false });
+        addEventListener('keydown', key);
+        cleanups.push(() => {
+          stage.removeEventListener('pointerdown', down);
+          stage.removeEventListener('pointermove', dmove);
+          stage.removeEventListener('pointerup', up);
+          stage.removeEventListener('pointercancel', up);
+          removeEventListener('wheel', wheel);
+          removeEventListener('keydown', key);
+        });
+
         // Only render while the tab is visible.
         const vis = () => (document.hidden ? engine.stop() : engine.start());
         document.addEventListener('visibilitychange', vis);
@@ -204,7 +340,11 @@ export class CityCanvas {
 
         engine.renderOnce();
         engine.start();
-        requestAnimationFrame(() => this.state.live.set(true));
+        requestAnimationFrame(() => {
+          this.state.live.set(true);
+          this.state.progress.set(-1);
+          document.documentElement.classList.add('city-live');
+        });
       })();
     });
   }

@@ -1,12 +1,13 @@
 /**
- * Signal City: a procedural, low-poly isometric Cairo built entirely in code (no model files).
- * One shared Lambert material patch draws lit windows from world position, so hundreds of
- * instanced buildings cost a single draw call. Everything here runs only in the browser,
- * lazily, after first paint.
+ * Signal City v2: a cinematic, procedural low-poly Cairo at night (or golden hour by day).
+ * Built entirely in code: instanced buildings with shader windows, a painted ground with baked
+ * ambient occlusion and street-light pools, volumetric light cones, a Nile with reflections,
+ * feluccas, traffic light-trails, and a filmic post stack (bloom, tilt-shift, AgX, grain).
+ * Runs only in the browser, lazily, after first paint. Decorative: the page text is the content.
  */
 import {
   AdditiveBlending,
-  BoxGeometry,
+  Box3,
   BufferAttribute,
   BufferGeometry,
   CanvasTexture,
@@ -16,45 +17,62 @@ import {
   CylinderGeometry,
   DirectionalLight,
   DoubleSide,
-  EdgesGeometry,
-  Fog,
+  FogExp2,
   Group,
+  HalfFloatType,
   HemisphereLight,
   InstancedMesh,
-  LineBasicMaterial,
-  LineSegments,
   Material,
   MathUtils,
   Mesh,
   MeshBasicMaterial,
   MeshLambertMaterial,
+  MeshStandardMaterial,
+  NoToneMapping,
+  ACESFilmicToneMapping,
   Object3D,
-  OrthographicCamera,
   PCFShadowMap,
+  PerspectiveCamera,
   PlaneGeometry,
   Points,
-  PointsMaterial,
-  Box3,
-  Ray,
+  Raycaster,
+  RepeatWrapping,
   Scene,
+  ShaderMaterial,
   SphereGeometry,
-  Sprite,
-  SpriteMaterial,
   SRGBColorSpace,
   Texture,
+  TextureLoader,
   TorusGeometry,
   Vector2,
   Vector3,
   WebGLRenderer,
 } from 'three';
-import { BUILDINGS, BuildingKind, DESERT_X, LOTS, NILE, ROAD, SLAB } from './layout';
+import {
+  BlendFunction,
+  BloomEffect,
+  EffectComposer,
+  EffectPass,
+  KernelSize,
+  NoiseEffect,
+  RenderPass,
+  TiltShiftEffect,
+  ToneMappingEffect,
+  ToneMappingMode,
+  VignetteEffect,
+} from 'postprocessing';
+import { BUILDINGS, BuildingKind, DESERT_X, LOTS, NILE, ROAD } from './layout';
+import { U, beamMat, cityMat, css, damp, disposeMaterial, drawNeon, easeInOut, glowTexture, ramp, rng, skyMat, smooth, waterMat } from './fx';
+import { box, cairoTowerGeo, carGeo, cyl, feluccaGeo, lampGeo, merge, mosqueGeo, palmGeo, projectBuilding, ProjectBuilding } from './builders';
 
-export type Tier = 'high' | 'low';
+export type Tier = 'high' | 'low' | 'lite';
 export type Side = 'left' | 'right' | 'bottom' | 'top' | 'none';
 
 export interface CityProject {
   slug: string;
   name: string;
+  /** Screenshot base path (without the -640.webp suffix), if the project has one. */
+  image?: string;
 }
 
 export interface CityOptions {
@@ -64,313 +82,305 @@ export interface CityOptions {
   tier: Tier;
   projects: readonly CityProject[];
   heroSign: readonly [string, string];
-  /** Play the drop-from-the-sky intro (skipped when a poster was already on screen). */
+  /** Play the build-up intro (skipped when a poster was already on screen). */
   intro?: boolean;
   onHover?: (index: number) => void;
+  onProgress?: (p: number) => void;
 }
 
-/* ------------------------------------------------------------------ helpers */
-
-function rng(seed: number): () => number {
-  return () => {
-    seed |= 0;
-    seed = (seed + 0x6d2b79f5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-const smooth = (x: number) => {
-  const t = MathUtils.clamp(x, 0, 1);
-  return t * t * (3 - 2 * t);
-};
-const easeInOut = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
-const damp = (a: number, b: number, lambda: number, dt: number) => MathUtils.lerp(a, b, 1 - Math.exp(-lambda * dt));
-
-/** Shared uniforms for every patched material. */
-const U = {
-  uNight: { value: 1 },
-  uRise: { value: 0 },
-  uTime: { value: 0 },
-};
-
-/**
- * Lambert material with optional procedural windows (CITY_WINDOWS) and the intro
- * "city grows out of the ground" effect for instanced buildings (CITY_RISE).
- */
-function cityMat(color: number, opts: { windows?: boolean; rise?: boolean; emissive?: number } = {}): MeshLambertMaterial {
-  const m = new MeshLambertMaterial({ color, emissive: opts.emissive ?? 0x000000 });
-  const defines: Record<string, string> = {};
-  if (opts.windows) defines['CITY_WINDOWS'] = '';
-  if (opts.rise) defines['CITY_RISE'] = '';
-  m.defines = defines;
-  m.onBeforeCompile = (s) => {
-    s.uniforms['uNight'] = U.uNight;
-    s.uniforms['uRise'] = U.uRise;
-    s.vertexShader = s.vertexShader
-      .replace(
-        '#include <common>',
-        `#include <common>
-uniform float uRise;
-varying vec3 vWPos;
-varying vec3 vWNrm;`,
-      )
-      .replace(
-        '#include <begin_vertex>',
-        `#include <begin_vertex>
-#ifdef CITY_RISE
-{
-  vec2 org = modelMatrix[3].xz;
-  #ifdef USE_INSTANCING
-  org += instanceMatrix[3].xz;
-  #endif
-  float k = clamp(uRise * 1.6 - length(org) / 75.0, 0.0, 1.0);
-  k = 1.0 - pow(1.0 - k, 3.0);
-  transformed.y *= max(k, 0.002);
-}
-#endif`,
-      )
-      .replace(
-        '#include <project_vertex>',
-        `#include <project_vertex>
-{
-  vec4 wp = vec4(transformed, 1.0);
-  vec3 n = objectNormal;
-  #ifdef USE_INSTANCING
-  wp = instanceMatrix * wp;
-  n = mat3(instanceMatrix) * n;
-  #endif
-  wp = modelMatrix * wp;
-  vWPos = wp.xyz;
-  vWNrm = normalize(mat3(modelMatrix) * n);
-}`,
-      );
-    s.fragmentShader = s.fragmentShader
-      .replace(
-        '#include <common>',
-        `#include <common>
-uniform float uNight;
-varying vec3 vWPos;
-varying vec3 vWNrm;
-float cityHash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }`,
-      )
-      .replace(
-        '#include <emissivemap_fragment>',
-        `#include <emissivemap_fragment>
-#ifdef CITY_WINDOWS
-{
-  float wall = 1.0 - step(0.5, abs(vWNrm.y));
-  bool xFace = abs(vWNrm.x) > 0.5;
-  vec2 uvw = xFace ? vWPos.zy : vWPos.xy;
-  float depth = floor((xFace ? vWPos.x : vWPos.z) * 1.7);
-  vec2 cell = uvw * vec2(1.35, 1.15);
-  vec2 f = fract(cell);
-  vec2 id = floor(cell) + vec2(depth * 7.0, depth * 3.0);
-  float win = step(0.24, f.x) * step(f.x, 0.76) * step(0.3, f.y) * step(f.y, 0.78) * step(0.75, vWPos.y);
-  float r = cityHash(id);
-  float lit = step(0.46, r);
-  vec3 wc = mix(vec3(1.0, 0.76, 0.42), vec3(0.55, 0.9, 1.0), step(0.82, fract(r * 7.13)));
-  totalEmissiveRadiance += wc * win * wall * lit * uNight * 1.15;
-  diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.5 + vec3(0.06, 0.1, 0.14), win * wall * (1.0 - uNight) * 0.75);
-}
-#endif`,
-      );
-  };
-  m.customProgramCacheKey = () => `city-${opts.windows ? 1 : 0}${opts.rise ? 1 : 0}`;
-  return m;
-}
-
-function glowTexture(): Texture {
-  const c = document.createElement('canvas');
-  c.width = c.height = 64;
-  const g = c.getContext('2d')!;
-  const grd = g.createRadialGradient(32, 32, 0, 32, 32, 32);
-  grd.addColorStop(0, 'rgba(255,255,255,1)');
-  grd.addColorStop(0.25, 'rgba(255,255,255,0.55)');
-  grd.addColorStop(1, 'rgba(255,255,255,0)');
-  g.fillStyle = grd;
-  g.fillRect(0, 0, 64, 64);
-  const t = new CanvasTexture(c);
-  t.colorSpace = SRGBColorSpace;
-  return t;
-}
-
-const hex = (n: number) => `#${n.toString(16).padStart(6, '0')}`;
-
-/* ------------------------------------------------------------------ engine */
+const DEG = Math.PI / 180;
+const LOW_KINDS: BuildingKind[] = ['stadium', 'cake', 'observatory'];
 
 interface Lot {
-  index: number; // project index
+  index: number;
   slug: string;
   group: Group;
   pos: Vector3;
-  height: number;
-  focus: Vector3;
-  t: number;
-  lift: number;
+  az: number;
+  b: ProjectBuilding;
   box: Box3;
-  sign: Sprite;
+  sign: Mesh;
+  signMat: MeshBasicMaterial;
   signCanvas: HTMLCanvasElement;
   signTex: CanvasTexture;
+  screenMat: MeshBasicMaterial;
   accent: number;
-  accentDay: number;
-  accentMats: (MeshBasicMaterial | LineBasicMaterial)[];
+  glow: number;
 }
 
-interface Themed {
-  mat: { color: Color };
-  day: Color;
-  night: Color;
+interface Key {
+  pos: Vector3;
+  tgt: Vector3;
+  sx: number;
+  sy: number;
+}
+
+interface Car {
+  t: number;
+  speed: number;
+  lane: number;
+}
+
+type GlowSpec = { p: [number, number, number]; c: number; s: number; blink?: number; day?: number };
+
+/** Instanced soft glow points (lamps, lanterns, aviation lights) with optional blinking. */
+function glowPoints(tex: Texture, pts: GlowSpec[]): Points {
+  const n = pts.length;
+  const pos = new Float32Array(n * 3);
+  const col = new Float32Array(n * 3);
+  const size = new Float32Array(n);
+  const blink = new Float32Array(n);
+  const day = new Float32Array(n);
+  const c = new Color();
+  pts.forEach((q, i) => {
+    pos.set(q.p, i * 3);
+    c.set(q.c);
+    col.set([c.r, c.g, c.b], i * 3);
+    size[i] = q.s;
+    blink[i] = q.blink ?? 0;
+    day[i] = q.day ?? 0.12;
+  });
+  const g = new BufferGeometry();
+  g.setAttribute('position', new BufferAttribute(pos, 3));
+  g.setAttribute('aColor', new BufferAttribute(col, 3));
+  g.setAttribute('aSize', new BufferAttribute(size, 1));
+  g.setAttribute('aBlink', new BufferAttribute(blink, 1));
+  g.setAttribute('aDay', new BufferAttribute(day, 1));
+  const m = new ShaderMaterial({
+    uniforms: { uMap: { value: tex }, uNight: U.uNight, uTime: U.uTime, uScale: { value: 400 }, uGain: { value: 1 } },
+    vertexShader: `
+attribute vec3 aColor; attribute float aSize; attribute float aBlink; attribute float aDay;
+uniform float uNight; uniform float uTime; uniform float uScale;
+varying vec3 vC; varying float vA;
+void main(){
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  float b = aBlink > 0.0 ? step(0.55, fract(uTime * 0.6 + aBlink)) : 1.0;
+  vA = b * mix(aDay, 1.0, uNight);
+  vC = aColor;
+  gl_PointSize = aSize * uScale / -mv.z;
+  gl_Position = projectionMatrix * mv;
+}`,
+    fragmentShader: `
+uniform sampler2D uMap; uniform float uGain;
+varying vec3 vC; varying float vA;
+void main(){
+  float t = texture2D(uMap, gl_PointCoord).r;
+  gl_FragColor = vec4(vC * t * vA * uGain, 1.0);
+}`,
+    transparent: true,
+    depthWrite: false,
+    blending: AdditiveBlending,
+    toneMapped: false,
+  });
+  const p = new Points(g, m);
+  p.frustumCulled = false;
+  p.renderOrder = 6;
+  return p;
+}
+
+/** Additive light-trail quads for traffic (long-exposure look). */
+function trailMat(color: number, opacity: number): ShaderMaterial {
+  return new ShaderMaterial({
+    uniforms: { uColor: { value: new Color(color) }, uOpacity: { value: opacity }, uNight: U.uNight },
+    vertexShader: `
+varying vec2 vUv;
+void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `
+uniform vec3 uColor; uniform float uOpacity; uniform float uNight; varying vec2 vUv;
+void main(){
+  float a = pow(vUv.x, 2.2) * (1.0 - pow(abs(vUv.y - 0.5) * 2.0, 2.0)) * uOpacity * uNight;
+  gl_FragColor = vec4(uColor * a, a);
+}`,
+    transparent: true,
+    depthWrite: false,
+    blending: AdditiveBlending,
+    toneMapped: false,
+  });
 }
 
 export class CityEngine {
   private readonly renderer: WebGLRenderer;
   readonly scene = new Scene();
-  readonly camera = new OrthographicCamera(-1, 1, 1, -1, 1, 600);
+  readonly camera = new PerspectiveCamera(30, 1, 0.5, 1400);
+  private composer?: EffectComposer;
+  private bloom?: BloomEffect;
+  private tilt?: TiltShiftEffect;
   private readonly hemi = new HemisphereLight(0xffffff, 0x444444, 1);
-  private readonly sun = new DirectionalLight(0xffffff, 1);
-  private readonly moon = new DirectionalLight(0x9db4ff, 0.6);
-  private readonly fog = new Fog(0x161a3e, 100, 300);
+  private readonly key = new DirectionalLight(0xffffff, 1);
+  private readonly fog = new FogExp2(0x120f2a, 0.0062);
+  private readonly sky = skyMat();
+  private readonly water = waterMat();
   private readonly curve: CatmullRomCurve3;
-  private readonly roadLen: number;
-  private readonly themed: Themed[] = [];
+  private readonly roadSamples: Vector2[] = [];
   private readonly lots: Lot[] = [];
   private readonly disposables: { dispose(): void }[] = [];
   private readonly glowTex: Texture;
-  private readonly glowMats: { mat: PointsMaterial | MeshBasicMaterial | SpriteMaterial; size?: number; night: number; day: number }[] = [];
-  private cars!: { mesh: InstancedMesh; cabin: InstancedMesh; lights: Points; data: { t: number; speed: number; lane: number }[] };
-  private beam!: Mesh;
-  private ring!: Mesh;
-  private heroSign!: Sprite;
-  private pyramidMat!: MeshLambertMaterial;
-  private water!: MeshLambertMaterial;
-  private sparkles!: Points;
+  private readonly beams: { mat: ShaderMaterial; night: number; day: number }[] = [];
+  private readonly glowSets: Points[] = [];
+  private readonly lit = new Set<MeshBasicMaterial>();
+  private readonly litInfo = new Map<Material, { c: Color; night: number; day: number }>();
+  private readonly occupied: { x: number; z: number; r: number }[] = [];
+  private readonly footprints: { x: number; z: number; w: number; d: number; rot: number }[] = [];
+  private readonly lampSpots: [number, number][] = [];
+  private readonly shopSpots: [number, number, number][] = [];
+  private readonly parks: [number, number, number][] = [];
+  private readonly mosqueSpots: [number, number][] = [];
+  private groundMat!: MeshStandardMaterial | MeshLambertMaterial;
+  private farGround!: Mesh;
+  private roadLen = 1;
+  private tanks?: InstancedMesh;
+  private acs?: InstancedMesh;
+  private antennas?: InstancedMesh;
+  private cars!: { body: InstancedMesh; head: InstancedMesh; tail: InstancedMesh; trailR: InstancedMesh; trailW: InstancedMesh; data: Car[] };
+  private boats!: { mesh: InstancedMesh; lights: Points; data: { x: number; z: number; v: number; ph: number }[] };
+  private activeBeam!: Mesh;
+  private activeBeamMat!: ShaderMaterial;
+  private activeRing!: Mesh;
+  private activeRingMat!: MeshBasicMaterial;
+  private searchlights: Mesh[] = [];
+  private showBeams: Mesh[] = [];
+  private heroSignMat?: MeshBasicMaterial;
+  private heroCanvas!: HTMLCanvasElement;
+  private heroTex!: CanvasTexture;
+  private cairoMat!: MeshStandardMaterial | MeshLambertMaterial;
+  private pyramidMat!: MeshStandardMaterial | MeshLambertMaterial;
+  private readonly towerPos = new Vector3(10, 0, -16);
+  private readonly keyDir = new Vector3(60, 80, 40);
 
-  private dayP: number; // 0 night, 1 day
+  private dayP: number;
   private dayTarget: number;
   private theme: 'dark' | 'light';
-  private lang: 'en' | 'ar';
+  private readonly lang: 'en' | 'ar';
+  private readonly azBase: number;
   private readonly tier: Tier;
+  private readonly lite: boolean;
   private readonly opts: CityOptions;
 
-  // camera state
-  private u = -1;
-  private uTarget = -1;
+  u = -1;
+  uTarget = -1;
+  intro = 0;
+  /** How far the camera still has to travel (screenshot tooling waits for this). */
+  settle = 1;
+  private simTime = 0;
+  private readonly playIntro: boolean;
   private sides: Side[] = [];
   private heroSide: Side = 'none';
-  private intro = 0; // 0..1 drop-from-the-sky intro
-  private introStart = -1;
-  private pointer = new Vector2(0, 0);
-  private pointerS = new Vector2(0, 0);
+  private keys: Key[] = [];
+  private keysDirty = true;
+  private readonly camPos = new Vector3();
+  private readonly camTgt = new Vector3();
+  private camSX = 0;
+  private camSY = 0;
+  private firstCam = true;
+  private readonly pointer = new Vector2();
+  private readonly pointerS = new Vector2();
   private hover = -1;
   private active = -1;
   private width = 1;
   private height = 1;
-  private viewH = 26;
   private running = false;
   private raf = 0;
   private last = 0;
-  private frameBudget: number;
-  private first = true;
-  private camTarget = new Vector3();
-  private camZoom = 1;
-  private camSX = 0;
-  private camSY = 0;
-  private readonly ray = new Ray();
-  private readonly tmpV = new Vector3();
-  private readonly tmpV2 = new Vector3();
+  private readonly frameBudget: number;
+  private explore = false;
+  private readonly orbit = { az: 0, el: 0.5, dist: 80, tgt: new Vector3() };
+
+  private readonly raycaster = new Raycaster();
   private readonly dummy = new Object3D();
+  private readonly tmp = new Vector3();
+  private readonly tmp2 = new Vector3();
+  private readonly ndc = new Vector2();
 
   constructor(opts: CityOptions) {
     this.opts = opts;
     this.tier = opts.tier;
+    this.lite = opts.tier === 'lite';
     this.lang = opts.lang;
     this.theme = opts.theme;
+    this.azBase = (opts.lang === 'ar' ? -30 : 30) * DEG;
     this.dayP = this.dayTarget = opts.theme === 'light' ? 1 : 0;
-    this.frameBudget = opts.tier === 'low' ? 1000 / 32 : 0;
+    this.frameBudget = opts.tier === 'lite' ? 1000 / 31 : 0;
+    this.playIntro = opts.intro !== false;
 
-    this.renderer = new WebGLRenderer({
-      canvas: opts.canvas,
-      antialias: opts.tier === 'high',
-      alpha: true,
-      powerPreference: 'high-performance',
-      stencil: false,
-    });
-    this.renderer.setClearColor(0x000000, 0);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, opts.tier === 'high' ? 1.5 : 1.25));
+    this.renderer = new WebGLRenderer({ canvas: opts.canvas, antialias: this.lite, alpha: false, powerPreference: 'high-performance', stencil: false });
+    const dprCap = opts.tier === 'high' ? 1.5 : 1.25;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
+    this.renderer.outputColorSpace = SRGBColorSpace;
+    this.renderer.toneMapping = this.lite ? ACESFilmicToneMapping : NoToneMapping;
     if (opts.tier === 'high') {
       this.renderer.shadowMap.enabled = true;
       this.renderer.shadowMap.type = PCFShadowMap;
     }
-
     this.glowTex = glowTexture();
     this.disposables.push(this.glowTex);
     this.curve = new CatmullRomCurve3(ROAD.map(([x, z]) => new Vector3(x, 0, z)), false, 'catmullrom', 0.5);
-    this.roadLen = this.curve.getLength();
-
+    for (let i = 0; i <= 400; i++) {
+      const p = this.curve.getPointAt(i / 400);
+      this.roadSamples.push(new Vector2(p.x, p.z));
+    }
     this.scene.fog = this.fog;
-    this.scene.add(this.hemi, this.sun, this.sun.target, this.moon, this.moon.target);
+    this.scene.add(this.hemi, this.key, this.key.target);
     if (opts.tier === 'high') {
-      this.sun.castShadow = true;
-      this.sun.shadow.mapSize.set(2048, 2048);
-      this.sun.shadow.bias = -0.0008;
-      this.sun.shadow.normalBias = 0.02;
-      const sc = this.sun.shadow.camera;
-      sc.left = -46;
-      sc.right = 46;
-      sc.top = 46;
-      sc.bottom = -46;
-      sc.near = 1;
-      sc.far = 260;
+      this.key.castShadow = true;
+      this.key.shadow.mapSize.set(2048, 2048);
+      this.key.shadow.bias = -0.0006;
+      this.key.shadow.normalBias = 0.03;
+      const sc = this.key.shadow.camera;
+      sc.left = -80;
+      sc.right = 80;
+      sc.top = 60;
+      sc.bottom = -60;
+      sc.near = 10;
+      sc.far = 400;
     }
-
-    U.uRise.value = 0;
-    if (opts.intro === false) {
-      this.intro = 1;
-      U.uRise.value = 1;
-    }
+    U.uRise.value = this.playIntro ? 0 : 1;
+    U.uLit.value = this.playIntro ? 0 : 1;
+    this.intro = this.playIntro ? 0 : 1;
   }
 
-  /**
-   * Builds the city in small slices, yielding to the main thread between them so scrolling stays
-   * responsive while it loads, then pre-compiles shaders in parallel where the GPU driver allows it.
-   */
+  /** Builds the city in slices, yielding between them so the page stays responsive. */
   async init(): Promise<void> {
-    const r = rng(20251130);
-    const occupied: { x: number; z: number; r: number }[] = [];
-    const steps = [
-      () => this.buildBase(r),
-      () => this.road(),
-      () => this.projects(occupied),
-      () => this.landmarks(occupied),
-      () => this.filler(r, occupied),
-      () => this.trees(r, occupied),
-      () => this.carsBuild(r),
-      () => this.highlight(),
+    const r = rng(20261130);
+    const steps: (() => void)[] = [
+      () => this.buildSky(),
+      () => this.planLots(),
+      () => this.planLandmarks(),
+      () => this.buildFiller(r),
+      () => this.buildGround(r),
+      () => this.buildRoad(),
+      () => this.buildProjects(),
+      () => this.buildLandmarks(),
+      () => this.buildNile(r),
+      () => this.buildStreetLife(r),
+      () => this.buildCars(r),
+      () => this.buildHighlight(),
+      () => this.buildPost(),
     ];
-    for (const step of steps) {
-      step();
+    for (let i = 0; i < steps.length; i++) {
+      steps[i]();
+      this.opts.onProgress?.((i + 1) / (steps.length + 1));
       await new Promise((res) => setTimeout(res, 0));
     }
     this.applyTheme(this.dayP);
     try {
       await this.renderer.compileAsync(this.scene, this.camera);
     } catch {
-      /* falls back to compiling on first render */
+      /* compiles on first render instead */
     }
+    this.opts.onProgress?.(1);
+    this.loadScreens();
   }
 
   /* ---------------------------------------------------------------- public API */
 
-  /** Scroll position mapped to the camera path: -1 = hero overview, 0..n-1 = stops, n = finale overview. */
   setProgress(u: number): void {
     this.uTarget = u;
   }
 
-  /** Where the text card sits for each stop, so the camera frames the building on the free side. */
   setLayout(sides: Side[], heroSide: Side): void {
     this.sides = sides;
     this.heroSide = heroSide;
+    this.keysDirty = true;
   }
 
   setActive(i: number): void {
@@ -381,25 +391,57 @@ export class CityEngine {
     if (theme === this.theme) return;
     this.theme = theme;
     this.dayTarget = theme === 'light' ? 1 : 0;
-    for (const lot of this.lots) this.drawSign(lot);
-    this.drawHeroSign();
   }
 
   setPointer(x: number, y: number): void {
     this.pointer.set(x, y);
   }
 
-  /** Returns the project index under the pointer (desktop hover), or -1. */
+  /** Free-look mode: the scroll tour hands the camera to drag / zoom / pan. */
+  setExplore(on: boolean): void {
+    if (on === this.explore) return;
+    this.explore = on;
+    if (on) {
+      this.orbit.tgt.copy(this.camTgt);
+      const d = this.tmp.copy(this.camPos).sub(this.camTgt);
+      this.orbit.dist = d.length();
+      this.orbit.az = Math.atan2(d.x, d.z);
+      this.orbit.el = Math.asin(MathUtils.clamp(d.y / this.orbit.dist, -1, 1));
+    }
+  }
+
+  orbitBy(dx: number, dy: number): void {
+    this.orbit.az -= dx * 0.005;
+    this.orbit.el = MathUtils.clamp(this.orbit.el + dy * 0.004, 0.1, 1.35);
+  }
+
+  zoomBy(delta: number): void {
+    this.orbit.dist = MathUtils.clamp(this.orbit.dist * Math.exp(delta * 0.0012), 14, 260);
+  }
+
+  panBy(dx: number, dz: number): void {
+    const s = this.orbit.dist / 400;
+    const ca = Math.cos(this.orbit.az);
+    const sa = Math.sin(this.orbit.az);
+    this.orbit.tgt.x = MathUtils.clamp(this.orbit.tgt.x + (-dx * ca + dz * sa) * s, -90, 90);
+    this.orbit.tgt.z = MathUtils.clamp(this.orbit.tgt.z + (dx * sa + dz * ca) * s, -70, 40);
+  }
+
+  focusLot(i: number): void {
+    const lot = this.lots.find((l) => l.index === i);
+    if (!lot) return;
+    this.orbit.tgt.set(lot.pos.x, lot.b.focusY, lot.pos.z);
+    this.orbit.dist = Math.max(28, lot.b.height * 1.6 + 16);
+  }
+
   pick(ndcX: number, ndcY: number): number {
-    this.tmpV.set(ndcX, ndcY, -1).unproject(this.camera);
-    this.camera.getWorldDirection(this.tmpV2);
-    this.ray.set(this.tmpV, this.tmpV2);
+    this.raycaster.setFromCamera(this.ndc.set(ndcX, ndcY), this.camera);
     let best = -1;
     let bestD = Infinity;
     for (const lot of this.lots) {
-      const hit = this.ray.intersectBox(lot.box, this.tmpV2.clone());
+      const hit = this.raycaster.ray.intersectBox(lot.box, this.tmp2);
       if (hit) {
-        const d = hit.distanceTo(this.tmpV);
+        const d = hit.distanceTo(this.raycaster.ray.origin);
         if (d < bestD) {
           bestD = d;
           best = lot.index;
@@ -417,9 +459,15 @@ export class CityEngine {
     this.width = Math.max(1, w);
     this.height = Math.max(1, h);
     this.renderer.setSize(this.width, this.height, false);
+    this.composer?.setSize(this.width, this.height, false);
     const aspect = this.width / this.height;
-    // Keep roughly the same world width on portrait screens.
-    this.viewH = Math.max(26, 21 / aspect);
+    this.camera.fov = aspect < 0.8 ? 44 : aspect < 1.2 ? 38 : 30;
+    this.camera.aspect = aspect;
+    this.camera.updateProjectionMatrix();
+    const pr = this.renderer.getPixelRatio();
+    const scale = (this.height * pr) / (2 * Math.tan((this.camera.fov * DEG) / 2));
+    for (const g of this.glowSets) (g.material as ShaderMaterial).uniforms['uScale'].value = scale;
+    this.keysDirty = true;
   }
 
   start(): void {
@@ -442,9 +490,14 @@ export class CityEngine {
     cancelAnimationFrame(this.raf);
   }
 
-  /** Renders one frame synchronously (used to settle the first frame before fading in). */
   renderOnce(): void {
-    this.frame(0.016, performance.now() / 1000);
+    this.frame(0.001, performance.now() / 1000);
+  }
+
+  /** Advances the simulation by a fixed step and renders (offline capture / tests). */
+  step(dt: number): void {
+    this.simTime += dt;
+    this.frame(dt, 1000 + this.simTime);
   }
 
   dispose(): void {
@@ -453,1090 +506,1179 @@ export class CityEngine {
       const m = o as Mesh;
       m.geometry?.dispose?.();
       const mat = m.material as Material | Material[] | undefined;
-      if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
-      else mat?.dispose?.();
+      if (mat && !Array.isArray(mat)) (mat as MeshBasicMaterial).map?.dispose?.();
+      disposeMaterial(mat);
     });
     for (const d of this.disposables) d.dispose();
+    this.composer?.dispose();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
   }
 
-  /* ---------------------------------------------------------------- frame */
+  /* ---------------------------------------------------------------- planning */
 
-  private frame(dt: number, time: number): void {
-    U.uTime.value = time;
-    if (this.introStart < 0) this.introStart = performance.now();
-
-    // Intro: the camera drops from the sky while the city grows.
-    if (this.intro < 1) {
-      this.intro = MathUtils.clamp((performance.now() - this.introStart) / 2600, 0, 1);
-      U.uRise.value = smooth(this.intro * 1.15);
-      this.lots.forEach((lot, i) => {
-        const k = smooth((this.intro - 0.25 - i * 0.03) * 2.2);
-        lot.group.scale.y = Math.max(0.001, k);
-      });
-      if (this.tanks) this.tanks.visible = this.intro > 0.9;
+  private distRoad(x: number, z: number): number {
+    let best = Infinity;
+    for (const s of this.roadSamples) {
+      const d = (s.x - x) ** 2 + (s.y - z) ** 2;
+      if (d < best) best = d;
     }
-
-    // Day / night transition = the sun setting or rising.
-    if (Math.abs(this.dayP - this.dayTarget) > 0.0005) {
-      this.dayP = damp(this.dayP, this.dayTarget, 2.2, dt);
-      if (Math.abs(this.dayP - this.dayTarget) < 0.002) this.dayP = this.dayTarget;
-      this.applyTheme(this.dayP);
-    }
-
-    this.u = damp(this.u, this.uTarget, 3.2, dt);
-    this.pointerS.x = damp(this.pointerS.x, this.pointer.x, 3, dt);
-    this.pointerS.y = damp(this.pointerS.y, this.pointer.y, 3, dt);
-    this.updateCamera(dt);
-    this.updateLots(dt, time);
-    this.updateCars(dt);
-    this.updateFx(time);
-    this.renderer.render(this.scene, this.camera);
+    return Math.sqrt(best);
   }
 
-  private overview(): { target: Vector3; zoom: number; sx: number; sy: number } {
-    const aspect = this.width / this.height;
-    const portrait = aspect < 1;
-    const worldW = this.viewH * aspect;
-    const zoom = portrait ? worldW / 64 : worldW / 112;
-    let sx = 0;
-    let sy = 0;
-    if (this.heroSide === 'left') sx = 0.21;
-    else if (this.heroSide === 'right') sx = -0.21;
-    else if (this.heroSide === 'bottom') sy = 0.2;
-    else if (this.heroSide === 'top') sy = -0.2;
-    return { target: new Vector3(portrait ? (this.lang === 'ar' ? 14 : -14) : 0, 0, -3), zoom, sx, sy };
-  }
-
-  private sideOffset(side: Side | undefined): [number, number] {
-    switch (side) {
-      case 'left':
-        return [0.22, -0.02];
-      case 'right':
-        return [-0.22, -0.02];
-      case 'bottom':
-        return [0, 0.15];
-      default:
-        return [0, 0];
-    }
-  }
-
-  private lotByStop(k: number): Lot {
-    return this.lots[MathUtils.clamp(k, 0, this.lots.length - 1)];
-  }
-
-  private updateCamera(dt: number): void {
-    const n = this.lots.length;
-    const u = this.u;
-    const portrait = this.width < this.height;
-    const stopZoom = portrait ? 1.2 : 1.25;
-    const transitZoom = portrait ? 1.05 : 0.95;
-    let target: Vector3;
-    let zoom: number;
-    let sx: number;
-    let sy: number;
-
-    const ov = this.overview();
-    if (u <= 0) {
-      const a = easeInOut(MathUtils.clamp(u + 1, 0, 1));
-      const s0 = this.lotByStop(0);
-      const [ox, oy] = this.sideOffset(this.sides[0]);
-      target = ov.target.clone().lerp(s0.focus, a);
-      zoom = MathUtils.lerp(ov.zoom, stopZoom, a);
-      sx = MathUtils.lerp(ov.sx, ox, a);
-      sy = MathUtils.lerp(ov.sy, oy, a);
-    } else if (u >= n - 1) {
-      const a = easeInOut(MathUtils.clamp(u - (n - 1), 0, 1));
-      const sl = this.lotByStop(n - 1);
-      const [ox, oy] = this.sideOffset(this.sides[n - 1]);
-      const end = new Vector3(0, 0, -3);
-      target = sl.focus.clone().lerp(end, a);
-      zoom = MathUtils.lerp(stopZoom, ov.zoom * 1.05, a);
-      sx = MathUtils.lerp(ox, 0, a);
-      sy = MathUtils.lerp(oy, portrait ? 0.08 : 0, a);
-    } else {
-      const k = Math.floor(u);
-      const a = u - k;
-      const e = easeInOut(a);
-      const A = this.lotByStop(k);
-      const B = this.lotByStop(k + 1);
-      const road = this.curve.getPointAt(MathUtils.lerp(A.t, B.t, e));
-      const w = 1 - Math.sin(Math.PI * a);
-      const focus = A.focus.clone().lerp(B.focus, e);
-      target = road.lerp(focus, 0.35 + 0.65 * w);
-      zoom = MathUtils.lerp(transitZoom, stopZoom, w);
-      const [ax, ay] = this.sideOffset(this.sides[k]);
-      const [bx, by] = this.sideOffset(this.sides[k + 1]);
-      sx = MathUtils.lerp(ax, bx, e);
-      sy = MathUtils.lerp(ay, by, e);
-    }
-
-    // Intro: drop from the sky.
-    const ip = 1 - Math.pow(1 - this.intro, 3);
-    zoom *= MathUtils.lerp(0.45, 1, ip);
-
-    const lambda = 6;
-    this.camTarget.x = damp(this.camTarget.x, target.x, lambda, dt);
-    this.camTarget.y = damp(this.camTarget.y, target.y, lambda, dt);
-    this.camTarget.z = damp(this.camTarget.z, target.z, lambda, dt);
-    this.camZoom = damp(this.camZoom, zoom, lambda, dt);
-    this.camSX = damp(this.camSX, sx, lambda, dt);
-    this.camSY = damp(this.camSY, sy, lambda, dt);
-    if (this.first) {
-      this.first = false;
-      this.camTarget.copy(target);
-      this.camZoom = zoom;
-      this.camSX = sx;
-      this.camSY = sy;
-    }
-
-    const az = MathUtils.degToRad(MathUtils.lerp(62, 28, ip) + this.pointerS.x * 3);
-    const el = MathUtils.degToRad(MathUtils.lerp(68, 33, ip) - this.pointerS.y * 2);
-    const D = 160;
-    this.camera.position.set(
-      this.camTarget.x + Math.sin(az) * Math.cos(el) * D,
-      this.camTarget.y + Math.sin(el) * D,
-      this.camTarget.z + Math.cos(az) * Math.cos(el) * D,
-    );
-    this.camera.lookAt(this.camTarget);
-
-    const aspect = this.width / this.height;
-    const H = this.viewH / this.camZoom;
-    const W = H * aspect;
-    this.camera.left = -(0.5 + this.camSX) * W;
-    this.camera.right = (0.5 - this.camSX) * W;
-    this.camera.bottom = -(0.5 + this.camSY) * H;
-    this.camera.top = (0.5 - this.camSY) * H;
-    this.camera.updateProjectionMatrix();
-
-    // Fog hugs the visible depth range; the sun's shadow box follows the camera target.
-    this.fog.near = D + 6;
-    this.fog.far = D + 6 + 120 / Math.max(this.camZoom, 0.3);
-    if (this.tier === 'high') {
-      const r = MathUtils.clamp(30 / this.camZoom, 30, 80);
-      const sc = this.sun.shadow.camera;
-      sc.left = -r;
-      sc.right = r;
-      sc.top = r;
-      sc.bottom = -r;
-      sc.updateProjectionMatrix();
-    }
-    this.sun.target.position.copy(this.camTarget);
-    this.moon.target.position.copy(this.camTarget);
-    this.positionSun();
-
-    // Pixel size of glow points follows the zoom (ortho cameras ignore size attenuation).
-    const pxPerUnit = (this.height * this.renderer.getPixelRatio()) / H;
-    for (const g of this.glowMats) {
-      if (g.size && (g.mat as PointsMaterial).isPointsMaterial) (g.mat as PointsMaterial).size = g.size * pxPerUnit;
-    }
-  }
-
-  private positionSun(): void {
-    const p = this.dayP;
-    // Elevation sweeps from below the horizon (night) to high noon (day): a real sunset on toggle.
-    const elev = MathUtils.degToRad(MathUtils.lerp(-12, 52, p));
-    const az = MathUtils.degToRad(MathUtils.lerp(-35, 40, p));
-    const R = 120;
-    this.sun.position.set(
-      this.camTarget.x + Math.sin(az) * Math.cos(elev) * R,
-      this.camTarget.y + Math.sin(elev) * R,
-      this.camTarget.z + Math.cos(az) * Math.cos(elev) * R,
-    );
-    this.moon.position.set(this.camTarget.x - 60, this.camTarget.y + 90, this.camTarget.z - 30);
-  }
-
-  private updateLots(dt: number, time: number): void {
-    for (const lot of this.lots) {
-      const isHover = lot.index === this.hover;
-      const isActive = lot.index === this.active;
-      lot.lift = damp(lot.lift, isHover ? 1.1 : isActive ? 0.35 : 0, 8, dt);
-      lot.group.position.y = lot.lift;
-      const sm = lot.sign.material as SpriteMaterial;
-      sm.opacity = damp(sm.opacity, isActive || isHover ? 1 : this.active < 0 ? 0.9 : 0.55, 6, dt);
-      lot.sign.position.y = lot.height + 2.2 + lot.lift + Math.sin(time * 1.6 + lot.index) * 0.12;
-    }
-    const lot = this.active >= 0 ? this.lots.find((l) => l.index === this.active) : undefined;
-    const bm = this.beam.material as MeshBasicMaterial;
-    const rm = this.ring.material as MeshBasicMaterial;
-    const show = lot ? 1 : 0;
-    bm.opacity = damp(bm.opacity, show * MathUtils.lerp(0.5, 0.0, this.dayP), 5, dt);
-    rm.opacity = damp(rm.opacity, show * (0.55 + Math.sin(time * 3) * 0.2), 5, dt);
-    if (lot) {
-      this.beam.position.set(lot.pos.x, 0, lot.pos.z);
-      this.ring.position.set(lot.pos.x, 0.06, lot.pos.z);
-      const s = 1 + ((time * 0.8) % 1) * 0.6;
-      this.ring.scale.set(s, s, s);
-      bm.color.setHex(this.dayP > 0.5 ? lot.accentDay : lot.accent);
-      rm.color.copy(bm.color);
-    }
-  }
-
-  private updateCars(dt: number): void {
-    const { mesh, cabin, lights, data } = this.cars;
-    const pos = lights.geometry.getAttribute('position') as BufferAttribute;
-    const p = new Vector3();
-    const tan = new Vector3();
-    for (let i = 0; i < data.length; i++) {
-      const c = data[i];
-      c.t = (c.t + (c.speed * dt) / this.roadLen + 1) % 1;
-      this.curve.getPointAt(c.t, p);
-      this.curve.getTangentAt(c.t, tan);
-      const dir = c.lane > 0 ? 1 : -1;
-      const nx = -tan.z;
-      const nz = tan.x;
-      const x = p.x + nx * c.lane;
-      const z = p.z + nz * c.lane;
-      const ang = Math.atan2(-tan.z * dir, tan.x * dir);
-      this.dummy.position.set(x, 0.32, z);
-      this.dummy.rotation.set(0, ang, 0);
-      this.dummy.scale.set(1, 1, 1);
-      this.dummy.updateMatrix();
-      mesh.setMatrixAt(i, this.dummy.matrix);
-      this.dummy.position.y = 0.62;
-      this.dummy.scale.set(0.55, 1, 0.9);
-      this.dummy.updateMatrix();
-      cabin.setMatrixAt(i, this.dummy.matrix);
-      const fx = Math.cos(ang) * 0.55;
-      const fz = -Math.sin(ang) * 0.55;
-      pos.setXYZ(i * 2, x + fx, 0.36, z + fz);
-      pos.setXYZ(i * 2 + 1, x - fx, 0.4, z - fz);
-    }
-    mesh.instanceMatrix.needsUpdate = true;
-    cabin.instanceMatrix.needsUpdate = true;
-    pos.needsUpdate = true;
-  }
-
-  private updateFx(time: number): void {
-    // Sound & light show on the pyramids at night.
-    const night = 1 - this.dayP;
-    const h = (time * 0.05) % 1;
-    this.pyramidMat.emissive.setHSL(h, 0.65, 0.09 * night);
-    (this.sparkles.material as PointsMaterial).opacity = night * (0.55 + 0.3 * Math.sin(time * 2.1));
-    // Neon sign flicker on during the intro.
-    const hs = this.heroSign.material as SpriteMaterial;
-    const flick = this.intro < 0.55 ? 0.08 : this.intro < 0.85 ? (Math.sin(time * 47) + Math.sin(time * 13) > 0.3 ? 1 : 0.2) : 1;
-    hs.opacity = flick;
-  }
-
-  /* ---------------------------------------------------------------- theme */
-
-  private reg<T extends { color: Color }>(mat: T, day: number, night: number): T {
-    this.themed.push({ mat, day: new Color(day), night: new Color(night) });
-    return mat;
-  }
-
-  private applyTheme(p: number): void {
-    const night = 1 - p;
-    U.uNight.value = smooth(night * 1.2 - 0.1);
-    const lerp = (a: number, b: number) => new Color(a).lerp(new Color(b), p);
-    this.hemi.color.copy(lerp(0x31407a, 0xfff0dc));
-    this.hemi.groundColor.copy(lerp(0x0a0c16, 0xb59872));
-    this.hemi.intensity = MathUtils.lerp(0.95, 1.15, p);
-    // Sun turns orange as it nears the horizon.
-    const sunCol = new Color(0xff7a3d).lerp(new Color(0xfff1d8), smooth((p - 0.15) / 0.6));
-    this.sun.color.copy(sunCol);
-    this.sun.intensity = 2.5 * smooth(p * 1.4);
-    this.moon.intensity = 0.75 * night;
-    this.fog.color.copy(lerp(0x141938, 0xf2dcc0));
-    for (const t of this.themed) t.mat.color.copy(t.night).lerp(t.day, p);
-    for (const g of this.glowMats) g.mat.opacity = MathUtils.lerp(g.night, g.day, p);
-    for (const lot of this.lots) {
-      const c = new Color(lot.accent).lerp(new Color(lot.accentDay), p);
-      for (const m of lot.accentMats) m.color.copy(c);
-    }
-    if (this.water) this.water.emissive.setRGB(0.02 * night, 0.05 * night, 0.12 * night);
-    this.positionSun();
-  }
-
-  /* ---------------------------------------------------------------- build */
-
-  private buildBase(r: () => number): void {
-    const s = this.scene;
-
-    // Diorama slab with earth layers.
-    const slabTop = this.reg(cityMat(0xd8c6a2), 0xd8c6a2, 0x1a1f33);
-    const slabSide = this.reg(cityMat(0xb08a5e), 0xb08a5e, 0x121528);
-    const slab = new Mesh(new BoxGeometry(SLAB.w, 6, SLAB.d), [slabSide, slabSide, slabTop, slabSide, slabSide, slabSide]);
-    slab.position.y = -3;
-    slab.receiveShadow = true;
-    s.add(slab);
-    const under = new Mesh(new BoxGeometry(SLAB.w - 4, 3, SLAB.d - 4), this.reg(cityMat(0x8a6a48), 0x8a6a48, 0x0c0e1c));
-    under.position.y = -7;
-    s.add(under);
-
-    // Desert at the far end, with the pyramids.
-    const desert = new Mesh(new PlaneGeometry(SLAB.w / 2 - DESERT_X, SLAB.d), this.reg(cityMat(0xedc98c), 0xedc98c, 0x2c2a48));
-    desert.rotation.x = -Math.PI / 2;
-    desert.position.set((DESERT_X + SLAB.w / 2) / 2, 0.02, 0);
-    desert.receiveShadow = true;
-    s.add(desert);
-    this.pyramidMat = this.reg(cityMat(0xe2b874), 0xe2b874, 0x3a3656);
-    const pyr: [number, number, number][] = [
-      [57, -13, 9],
-      [62, -2, 6.5],
-      [52, -22, 5],
-    ];
-    for (const [x, z, h] of pyr) {
-      const m = new Mesh(new ConeGeometry(h * 0.95, h, 4, 1), this.pyramidMat);
-      m.rotation.y = Math.PI / 4;
-      m.position.set(x, h / 2, z);
-      m.castShadow = m.receiveShadow = true;
-      s.add(m);
-    }
-
-    // The Nile with Zamalek island and the Cairo Tower.
-    this.water = this.reg(cityMat(0x3b8cc4), 0x3b8cc4, 0x0b1a3c);
-    const nile = new Mesh(new PlaneGeometry(SLAB.w, NILE.z1 - NILE.z0), this.water);
-    nile.rotation.x = -Math.PI / 2;
-    nile.position.set(0, 0.03, (NILE.z0 + NILE.z1) / 2);
-    s.add(nile);
-    const bankMat = this.reg(cityMat(0x9fbf6a), 0x9fbf6a, 0x1c2d2e);
-    const island = new Mesh(new CylinderGeometry(1, 1, 0.3, 24), bankMat);
-    island.scale.set(9, 1, 2.6);
-    island.position.set(-30, 0.1, (NILE.z0 + NILE.z1) / 2);
-    island.receiveShadow = true;
-    s.add(island);
-    this.cairoTower(-30, (NILE.z0 + NILE.z1) / 2);
-    // Water sparkles (night).
-    {
-      const n = 160;
-      const arr = new Float32Array(n * 3);
-      for (let i = 0; i < n; i++) {
-        arr[i * 3] = (r() - 0.5) * SLAB.w;
-        arr[i * 3 + 1] = 0.1;
-        arr[i * 3 + 2] = MathUtils.lerp(NILE.z0 + 0.6, NILE.z1 - 0.6, r());
+  private nearestU(x: number, z: number): number {
+    let best = 0;
+    let bd = Infinity;
+    this.roadSamples.forEach((s, i) => {
+      const d = (s.x - x) ** 2 + (s.y - z) ** 2;
+      if (d < bd) {
+        bd = d;
+        best = i;
       }
-      const g = new BufferGeometry();
-      g.setAttribute('position', new BufferAttribute(arr, 3));
-      const m = new PointsMaterial({ color: 0xbfe9ff, map: this.glowTex, transparent: true, depthWrite: false, blending: AdditiveBlending });
-      this.glowMats.push({ mat: m, size: 0.35, night: 0.8, day: 0 });
-      this.sparkles = new Points(g, m);
-      s.add(this.sparkles);
-    }
-
+    });
+    return best / 400;
   }
 
-  private road(): void {
-    const s = this.scene;
-    const N = 320;
-    const ribbon = (width: number, y: number) => {
-      const pos: number[] = [];
-      const idx: number[] = [];
-      const p = new Vector3();
-      const t = new Vector3();
-      for (let i = 0; i <= N; i++) {
-        const u = i / N;
-        this.curve.getPointAt(u, p);
-        this.curve.getTangentAt(u, t);
-        const nx = -t.z * width * 0.5;
-        const nz = t.x * width * 0.5;
-        pos.push(p.x + nx, y, p.z + nz, p.x - nx, y, p.z - nz);
-        if (i < N) {
-          const a = i * 2;
-          idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
-        }
-      }
-      const g = new BufferGeometry();
-      g.setAttribute('position', new BufferAttribute(new Float32Array(pos), 3));
-      g.setIndex(idx);
-      g.computeVertexNormals();
-      return g;
-    };
-    const walk = new Mesh(ribbon(6.4, 0.05), this.reg(cityMat(0xc9b796), 0xc9b796, 0x2a3046));
-    walk.receiveShadow = true;
-    s.add(walk);
-    const curb = new Mesh(ribbon(4.6, 0.075), this.reg(new MeshBasicMaterial({ color: 0xe8e2d0 }), 0xe9e3d3, 0x4a64b0));
-    s.add(curb);
-    const asphalt = new Mesh(ribbon(4.2, 0.09), this.reg(cityMat(0x5d616c), 0x5d616c, 0x161a28));
-    asphalt.receiveShadow = true;
-    s.add(asphalt);
-
-    // Lane dashes.
-    const dashes = Math.floor(this.roadLen / 2.2);
-    const dashMat = this.reg(new MeshBasicMaterial({ color: 0xfff3c4 }), 0xf6f1e4, 0xffd27a);
-    const dm = new InstancedMesh(new BoxGeometry(1, 0.02, 0.12), dashMat, dashes);
-    const p = new Vector3();
-    const t = new Vector3();
-    for (let i = 0; i < dashes; i++) {
-      const u = (i + 0.5) / dashes;
-      this.curve.getPointAt(u, p);
-      this.curve.getTangentAt(u, t);
-      this.dummy.position.set(p.x, 0.11, p.z);
-      this.dummy.rotation.set(0, Math.atan2(-t.z, t.x), 0);
-      this.dummy.scale.set(1, 1, 1);
-      this.dummy.updateMatrix();
-      dm.setMatrixAt(i, this.dummy.matrix);
-    }
-    s.add(dm);
-
-    // Street lamps: poles, glowing heads and light pools on the asphalt.
-    const lamps = Math.floor(this.roadLen / 5.5);
-    const count = lamps * 2;
-    const poles = new InstancedMesh(new CylinderGeometry(0.05, 0.07, 1.8, 5), this.reg(cityMat(0x6c7180), 0x6c7180, 0x3a4058), count);
-    const heads = new Float32Array(count * 3);
-    const pools = new InstancedMesh(
-      new PlaneGeometry(3.2, 3.2),
-      new MeshBasicMaterial({ color: 0xffc77a, map: this.glowTex, transparent: true, depthWrite: false, blending: AdditiveBlending }),
-      count,
-    );
-    this.glowMats.push({ mat: pools.material as MeshBasicMaterial, night: 0.55, day: 0 });
-    let k = 0;
-    for (let i = 0; i < lamps; i++) {
-      const u = (i + 0.25) / lamps;
-      this.curve.getPointAt(u, p);
-      this.curve.getTangentAt(u, t);
-      for (const side of [1, -1]) {
-        const x = p.x - t.z * 2.75 * side;
-        const z = p.z + t.x * 2.75 * side;
-        this.dummy.position.set(x, 0.9, z);
-        this.dummy.rotation.set(0, 0, 0);
-        this.dummy.scale.set(1, 1, 1);
-        this.dummy.updateMatrix();
-        poles.setMatrixAt(k, this.dummy.matrix);
-        heads.set([x, 1.85, z], k * 3);
-        this.dummy.position.set(x - t.z * -0.9 * side, 0.12, z + t.x * -0.9 * side);
-        this.dummy.rotation.set(-Math.PI / 2, 0, 0);
-        this.dummy.updateMatrix();
-        pools.setMatrixAt(k, this.dummy.matrix);
-        k++;
-      }
-    }
-    s.add(poles, pools);
-    const hg = new BufferGeometry();
-    hg.setAttribute('position', new BufferAttribute(heads, 3));
-    const hm = new PointsMaterial({ color: 0xffd9a0, map: this.glowTex, transparent: true, depthWrite: false, blending: AdditiveBlending });
-    this.glowMats.push({ mat: hm, size: 1.1, night: 1, day: 0.0 });
-    s.add(new Points(hg, hm));
+  private isFree(x: number, z: number, r: number): boolean {
+    for (const o of this.occupied) if (Math.hypot(o.x - x, o.z - z) < o.r + r) return false;
+    return true;
   }
 
-  /** Project buildings: one lot per project. Arabic walks the road the other way, so lots are reversed. */
-  private projects(occupied: { x: number; z: number; r: number }[]): void {
+  private freeSpot(x: number, z: number, r: number, roadClear = 6): [number, number] {
+    for (let k = 0; k < 240; k++) {
+      const a = k * 2.39996;
+      const d = Math.sqrt(k) * 2.2;
+      const px = x + Math.cos(a) * d;
+      const pz = z + Math.sin(a) * d;
+      const inNile = pz > NILE.z0 - r - 2 && pz < NILE.z1 + r + 1;
+      if (!inNile && this.isFree(px, pz, r) && this.distRoad(px, pz) > r + roadClear) return [px, pz];
+    }
+    return [x, z];
+  }
+
+  private planLots(): void {
     const n = this.opts.projects.length;
     const p = new Vector3();
     const t = new Vector3();
     this.opts.projects.forEach((proj, i) => {
       const lotIdx = this.lang === 'ar' ? n - 1 - i : i;
       const def = BUILDINGS[proj.slug] ?? BUILDINGS['vult'];
-      // Low buildings stand in front of the road, towers behind it, so nothing hides a stop.
-      const low = def.kind === 'stadium' || def.kind === 'cake' || def.kind === 'observatory';
-      const lotDef = { t: LOTS[Math.min(lotIdx, LOTS.length - 1)].t, side: low ? 1 : -1 };
-      this.curve.getPointAt(lotDef.t, p);
-      this.curve.getTangentAt(lotDef.t, t);
-      const off = lotDef.side * (low ? 6.8 : 7.4);
+      const low = LOW_KINDS.includes(def.kind);
+      const tt = LOTS[Math.min(lotIdx, LOTS.length - 1)].t;
+      this.curve.getPointAt(tt, p);
+      this.curve.getTangentAt(tt, t);
+      const off = low ? 9.4 : -9.8;
       const pos = new Vector3(p.x - t.z * off, 0, p.z + t.x * off);
-      const accentMats: (MeshBasicMaterial | LineBasicMaterial)[] = [];
-      const { group, height } = this.makeBuilding(def.kind, def, accentMats);
-      group.position.copy(pos);
-      // Face the road.
-      group.rotation.y = Math.atan2(-t.z, t.x) + (lotDef.side > 0 ? Math.PI : 0);
-      this.scene.add(group);
-      occupied.push({ x: pos.x, z: pos.z, r: 6.2 });
-
+      const az = this.azBase + (lotIdx % 2 ? 0.14 : -0.1) * (this.lang === 'ar' ? -1 : 1);
+      const b = projectBuilding(def.kind, { accent: def.accent, body: def.body }, this.lite);
+      this.occupied.push({ x: pos.x, z: pos.z, r: b.footprint * 0.75 + 1.5 });
+      this.footprints.push({ x: pos.x, z: pos.z, w: b.footprint, d: b.footprint * 0.85, rot: az });
       const signCanvas = document.createElement('canvas');
       signCanvas.width = 1024;
       signCanvas.height = 256;
       const signTex = new CanvasTexture(signCanvas);
       signTex.colorSpace = SRGBColorSpace;
       signTex.anisotropy = 4;
-      const sign = new Sprite(new SpriteMaterial({ map: signTex, transparent: true, depthWrite: false, opacity: 0.9 }));
-      sign.scale.set(8.4, 2.1, 1);
-      sign.position.set(pos.x, height + 2.2, pos.z);
-      sign.renderOrder = 10;
-      this.scene.add(sign);
+      const signMat = new MeshBasicMaterial({ map: signTex, transparent: true, depthWrite: false, toneMapped: false });
+      const sign = new Mesh(new PlaneGeometry(8.6, 2.15), signMat);
+      sign.renderOrder = 8;
       this.disposables.push(signTex);
-
-      const box = new Box3().setFromObject(group).expandByScalar(0.6);
-      const lot: Lot = {
+      this.lots.push({
         index: i,
         slug: proj.slug,
-        group,
+        group: b.group,
         pos,
-        height,
-        focus: new Vector3(pos.x, Math.min(height * 0.45, 5), pos.z),
-        t: lotDef.t,
-        lift: 0,
-        box,
+        az,
+        b,
+        box: new Box3(),
         sign,
+        signMat,
         signCanvas,
         signTex,
+        screenMat: new MeshBasicMaterial({ color: 0xffffff }),
         accent: def.accent,
-        accentDay: def.accentDay,
-        accentMats,
-      };
-      this.lots.push(lot);
-      this.drawSign(lot);
+        glow: 0,
+      });
     });
+  }
+
+  private planLandmarks(): void {
+    const [tx, tz] = this.freeSpot(9, -15, 6, 4);
+    this.towerPos.set(tx, 0, tz);
+    this.occupied.push({ x: tx, z: tz, r: 7 });
+    this.footprints.push({ x: tx, z: tz, w: 9.5, d: 8.5, rot: this.azBase });
+    for (const [mx, mz] of [[-47, -13], [31, -16], [-30, 17], [8, 22]] as const) {
+      const [x, z] = this.freeSpot(mx, mz, 6, 3);
+      this.occupied.push({ x, z, r: 6.5 });
+      this.footprints.push({ x, z, w: 9, d: 9, rot: 0 });
+      this.mosqueSpots.push([x, z]);
+    }
+  }
+
+  /* ---------------------------------------------------------------- building */
+
+  private buildSky(): void {
+    const m = new Mesh(new SphereGeometry(900, 32, 16), this.sky);
+    m.frustumCulled = false;
+    m.renderOrder = -10;
+    this.scene.add(m);
+  }
+
+  private addGlow(pts: GlowSpec[]): Points | undefined {
+    if (!pts.length) return undefined;
+    const p = glowPoints(this.glowTex, pts);
+    this.glowSets.push(p);
+    this.scene.add(p);
+    return p;
+  }
+
+  private litMat(color: number, night: number, day: number, opts: { transparent?: boolean; opacity?: number } = {}): MeshBasicMaterial {
+    const m = new MeshBasicMaterial({ color, toneMapped: false, transparent: !!opts.transparent, opacity: opts.opacity ?? 1, depthWrite: !opts.transparent });
+    this.litInfo.set(m, { c: new Color(color), night, day });
+    this.lit.add(m);
+    return m;
+  }
+
+  /** Filler city: one instanced draw call for ~1000+ buildings on a street grid. */
+  private buildFiller(r: () => number): void {
+    const pitch = 12;
+    const parcels: { x: number; z: number; w: number; d: number; h: number; rot: number }[] = [];
+    const clusters: [number, number, number][] = [
+      [-28, -12, 26],
+      [24, -12, 24],
+      [-10, -50, 22],
+      [-62, 14, 14],
+    ];
+    const lowTier = this.tier !== 'high';
+    for (let bx = -150; bx <= 44; bx += pitch) {
+      for (let bz = -150; bz <= 62; bz += pitch) {
+        for (const [ox, oz] of [[-2.6, -2.6], [2.6, -2.6], [-2.6, 2.6], [2.6, 2.6]] as const) {
+          const x = bx + ox + (r() - 0.5) * 0.6;
+          const z = bz + oz + (r() - 0.5) * 0.6;
+          if (z > NILE.z0 - 4.5 && z < NILE.z1 + 3.8) continue;
+          const far = Math.hypot(x * 0.8, z + 6);
+          if (far > 175) continue;
+          if (lowTier && far > 95 && r() < 0.45) continue;
+          if (this.tier === 'lite' && r() < 0.25) continue;
+          if (x > DESERT_X - 6 + (r() - 0.5) * 6) continue;
+          if (this.distRoad(x, z) < 6.4) continue;
+          if (!this.isFree(x, z, 2.4)) continue;
+          if (r() < 0.07) {
+            this.parks.push([x, z, 2.2]);
+            continue;
+          }
+          let h = 2.5 + r() * 6.5;
+          for (const [cx, cz, top] of clusters) {
+            const d = Math.hypot(x - cx, z - cz);
+            if (d < 26) h = Math.max(h, MathUtils.lerp(top, 6, d / 26) * (0.55 + r() * 0.6));
+          }
+          if (z > 30) h *= 0.75;
+          // Keep every stop's line of sight clear.
+          for (const lot of this.lots) {
+            const dx = Math.sin(lot.az);
+            const dz = Math.cos(lot.az);
+            const vx = x - lot.pos.x;
+            const vz = z - lot.pos.z;
+            const along = vx * dx + vz * dz;
+            const perp = Math.abs(vx * dz - vz * dx);
+            if (along > 0 && along < 80 && perp < lot.b.footprint * 0.7 + 5) {
+              h = Math.min(h, Math.max(1.6, lot.b.focusY * 0.3 + along * Math.tan(24 * DEG) * 0.8));
+            }
+          }
+          {
+            const dx = Math.sin(this.azBase);
+            const dz = Math.cos(this.azBase);
+            const vx = x - this.towerPos.x;
+            const vz = z - this.towerPos.z;
+            const along = vx * dx + vz * dz;
+            if (along > 0 && along < 60 && Math.abs(vx * dz - vz * dx) < 7) h = Math.min(h, 3 + along * 0.3);
+          }
+          const w = 3.4 + r() * 1.2;
+          const d = 3.4 + r() * 1.2;
+          parcels.push({ x, z, w, d, h, rot: r() < 0.15 ? (r() - 0.5) * 0.3 : 0 });
+          this.footprints.push({ x, z, w, d, rot: 0 });
+          if (r() < 0.4) this.shopSpots.push([x, z, r()]);
+        }
+      }
+    }
+    const palette = [0xd8c3a0, 0xcf9f78, 0xd9b07a, 0xd2aaa0, 0xe6dac4, 0xb4ada2, 0xa86a52, 0xc8b89c, 0xe2c9a6, 0x9c8f80];
+    const mat = cityMat(0xffffff, this.lite, { windows: true, rise: true });
+    const mesh = new InstancedMesh(box(1, 1, 1), mat, parcels.length);
+    const c = new Color();
+    parcels.forEach((q, i) => {
+      this.dummy.position.set(q.x, 0, q.z);
+      this.dummy.rotation.set(0, q.rot, 0);
+      this.dummy.scale.set(q.w, q.h, q.d);
+      this.dummy.updateMatrix();
+      mesh.setMatrixAt(i, this.dummy.matrix);
+      c.set(palette[Math.floor(r() * palette.length)]);
+      c.multiplyScalar(0.85 + r() * 0.25);
+      mesh.setColorAt(i, c);
+    });
+    mesh.castShadow = this.tier === 'high';
+    mesh.receiveShadow = this.tier === 'high';
+    this.scene.add(mesh);
+
+    // Rooftop clutter: water tanks, AC boxes, antennas with aviation lights.
+    const tanks: { x: number; y: number; z: number; s: number }[] = [];
+    const acs: { x: number; y: number; z: number; s: number }[] = [];
+    const blinks: GlowSpec[] = [];
+    const antennas: { x: number; y: number; z: number; h: number }[] = [];
+    for (const q of parcels) {
+      const roll = r();
+      if (q.h < 15 && roll < 0.5) tanks.push({ x: q.x + (r() - 0.5) * q.w * 0.5, y: q.h, z: q.z + (r() - 0.5) * q.d * 0.5, s: 0.7 + r() * 0.4 });
+      if (roll > 0.35 && roll < 0.8) acs.push({ x: q.x + (r() - 0.5) * q.w * 0.5, y: q.h, z: q.z + (r() - 0.5) * q.d * 0.5, s: 0.6 + r() * 0.5 });
+      if (q.h > 14 && r() < 0.6) {
+        const ah = 2 + r() * 3;
+        antennas.push({ x: q.x, y: q.h, z: q.z, h: ah });
+        blinks.push({ p: [q.x, q.h + ah + 0.1, q.z], c: 0xff2a2a, s: 0.6, blink: r(), day: 0.5 });
+      }
+    }
+    const inst = (g: BufferGeometry, m: Material, list: { x: number; y: number; z: number; s: number }[]) => {
+      const im = new InstancedMesh(g, m, Math.max(1, list.length));
+      im.count = list.length;
+      list.forEach((q, i) => {
+        this.dummy.position.set(q.x, q.y, q.z);
+        this.dummy.rotation.set(0, q.s * 7, 0);
+        this.dummy.scale.setScalar(q.s);
+        this.dummy.updateMatrix();
+        im.setMatrixAt(i, this.dummy.matrix);
+      });
+      im.castShadow = this.tier === 'high';
+      im.visible = !this.playIntro;
+      this.scene.add(im);
+      return im;
+    };
+    this.tanks = inst(merge([cyl(0.42, 0.42, 0.9, 8, 0, 0.35), box(0.7, 0.35, 0.7)]), cityMat(0xd9d4cb, this.lite), tanks);
+    this.acs = inst(box(0.9, 0.55, 0.6), cityMat(0x8f949c, this.lite), acs);
+    const am = new InstancedMesh(cyl(0.04, 0.06, 1, 5), cityMat(0x30333a, this.lite), Math.max(1, antennas.length));
+    am.count = antennas.length;
+    antennas.forEach((a, i) => {
+      this.dummy.position.set(a.x, a.y, a.z);
+      this.dummy.rotation.set(0, 0, 0);
+      this.dummy.scale.set(1, a.h, 1);
+      this.dummy.updateMatrix();
+      am.setMatrixAt(i, this.dummy.matrix);
+    });
+    am.visible = !this.playIntro;
+    this.antennas = am;
+    this.scene.add(am);
+    this.addGlow(blinks);
+  }
+
+  /**
+   * Ground: one big plane with a painted albedo (streets, sidewalks, parks, desert, baked AO
+   * under every building) and a painted night light map (street-light pools, shop fronts, neon spill).
+   */
+  private buildGround(r: () => number): void {
+    const X0 = -170;
+    const Z0 = -170;
+    const W = 340;
+    const D = 250;
+    const k = this.tier === 'high' ? 6 : 4;
+    const cw = W * k;
+    const ch = D * k;
+    const px = (x: number) => (x - X0) * k;
+    const pz = (z: number) => (z - Z0) * k;
+    const alb = document.createElement('canvas');
+    alb.width = cw;
+    alb.height = ch;
+    const g = alb.getContext('2d')!;
+    g.fillStyle = '#34343a';
+    g.fillRect(0, 0, cw, ch);
+    g.fillStyle = '#7d766b';
+    for (let bx = -150; bx <= 44; bx += 12) for (let bz = -150; bz <= 62; bz += 12) g.fillRect(px(bx - 5), pz(bz - 5), 10 * k, 10 * k);
+    g.fillStyle = '#6f685e';
+    for (let bx = -150; bx <= 44; bx += 12) for (let bz = -150; bz <= 62; bz += 12) g.fillRect(px(bx - 4.6), pz(bz - 4.6), 9.2 * k, 9.2 * k);
+    g.fillStyle = 'rgba(230,225,210,0.35)';
+    for (let bx = -144; bx <= 44; bx += 12) for (let z = -170; z < 80; z += 3) g.fillRect(px(bx) - k * 0.06, pz(z), k * 0.12, k * 1.4);
+    for (let bz = -144; bz <= 62; bz += 12) for (let x = -170; x < 50; x += 3) g.fillRect(px(x), pz(bz) - k * 0.06, k * 1.4, k * 0.12);
+    for (const [x, z, rr] of this.parks) {
+      g.fillStyle = '#4d6a3b';
+      g.fillRect(px(x - rr), pz(z - rr), rr * 2 * k, rr * 2 * k);
+    }
+    // Desert with soft dunes.
+    const grd = g.createLinearGradient(px(DESERT_X - 8), 0, px(DESERT_X + 6), 0);
+    grd.addColorStop(0, 'rgba(214,183,134,0)');
+    grd.addColorStop(1, 'rgba(214,183,134,1)');
+    g.fillStyle = grd;
+    g.fillRect(px(DESERT_X - 8), 0, cw - px(DESERT_X - 8), pz(NILE.z0 - 3));
+    g.fillRect(px(DESERT_X - 8), pz(NILE.z1 + 3), cw - px(DESERT_X - 8), ch - pz(NILE.z1 + 3));
+    for (let i = 0; i < 260; i++) {
+      const x = DESERT_X + r() * 130;
+      const z = -160 + r() * 230;
+      if (z > NILE.z0 - 4 && z < NILE.z1 + 4) continue;
+      g.fillStyle = r() < 0.5 ? 'rgba(240,210,160,0.25)' : 'rgba(170,130,85,0.18)';
+      g.beginPath();
+      g.ellipse(px(x), pz(z), (4 + r() * 10) * k, (1 + r() * 2.5) * k, r() * 0.6 - 0.3, 0, Math.PI * 2);
+      g.fill();
+    }
+    // Corniche promenades on both banks, the riverbed under the water.
+    g.fillStyle = '#9d9483';
+    g.fillRect(0, pz(NILE.z1), cw, 3.6 * k);
+    g.fillRect(0, pz(NILE.z0 - 3.6), cw, 3.6 * k);
+    g.fillStyle = '#0b1a24';
+    g.fillRect(0, pz(NILE.z0), cw, (NILE.z1 - NILE.z0) * k);
+    // Baked ambient occlusion: blurred dark footprints under every building, multiplied in.
+    const ao = document.createElement('canvas');
+    ao.width = cw;
+    ao.height = ch;
+    const a = ao.getContext('2d')!;
+    a.fillStyle = '#fff';
+    a.fillRect(0, 0, cw, ch);
+    a.fillStyle = '#5a5a5a';
+    for (const f of this.footprints) {
+      a.save();
+      a.translate(px(f.x), pz(f.z));
+      a.rotate(-f.rot);
+      a.fillRect((-f.w / 2 - 0.7) * k, (-f.d / 2 - 0.7) * k, (f.w + 1.4) * k, (f.d + 1.4) * k);
+      a.restore();
+    }
+    g.save();
+    g.globalCompositeOperation = 'multiply';
+    g.filter = `blur(${Math.round(k * 0.9)}px)`;
+    g.drawImage(ao, 0, 0);
+    g.restore();
+    const albTex = new CanvasTexture(alb);
+    albTex.colorSpace = SRGBColorSpace;
+    albTex.anisotropy = 8;
+
+    // Night light map.
+    const lk = k / 2;
+    const em = document.createElement('canvas');
+    em.width = W * lk;
+    em.height = D * lk;
+    const e = em.getContext('2d')!;
+    e.fillStyle = '#000';
+    e.fillRect(0, 0, em.width, em.height);
+    e.globalCompositeOperation = 'lighter';
+    const pool = (x: number, z: number, rad: number, rgb: string, alpha: number) => {
+      const cx = (x - X0) * lk;
+      const cz = (z - Z0) * lk;
+      const gg = e.createRadialGradient(cx, cz, 0, cx, cz, rad * lk);
+      gg.addColorStop(0, `rgba(${rgb},${alpha})`);
+      gg.addColorStop(1, `rgba(${rgb},0)`);
+      e.fillStyle = gg;
+      e.fillRect(cx - rad * lk, cz - rad * lk, rad * 2 * lk, rad * 2 * lk);
+    };
+    const p = new Vector3();
+    const t = new Vector3();
+    for (let u = 0.004; u < 1; u += 0.0125) {
+      this.curve.getPointAt(u, p);
+      this.curve.getTangentAt(u, t);
+      for (const side of [1, -1]) {
+        const x = p.x - t.z * 4.4 * side;
+        const z = p.z + t.x * 4.4 * side;
+        if (Math.abs(z - (NILE.z0 + NILE.z1) / 2) < 7) continue;
+        this.lampSpots.push([x, z]);
+        pool(x + t.z * 1.4 * side, z - t.x * 1.4 * side, 5, '255,170,90', 0.75);
+      }
+    }
+    for (const [x, z, s] of this.shopSpots) pool(x + (s - 0.5) * 4, z + 2.6, 2.6 + s * 2, s < 0.8 ? '255,150,70' : '120,200,255', 0.45);
+    for (let bx = -144; bx <= 44; bx += 12) for (let bz = -144; bz <= 62; bz += 24) if (r() < 0.6) pool(bx, bz + r() * 12, 3.2, '255,180,110', 0.4);
+    for (let x = -165; x < 165; x += 7) {
+      pool(x, NILE.z1 + 1.6, 3.6, '255,190,120', 0.6);
+      pool(x + 3.5, NILE.z0 - 1.6, 3.6, '255,190,120', 0.5);
+    }
+    for (const lot of this.lots) {
+      const rgb = new Color(lot.accent).toArray().map((v) => Math.round(v * 255)).join(',');
+      pool(lot.pos.x, lot.pos.z, lot.b.footprint * 1.1, rgb, 0.5);
+    }
+    const emTex = new CanvasTexture(em);
+    emTex.colorSpace = SRGBColorSpace;
+
+    const geo = new PlaneGeometry(W, D);
+    geo.rotateX(-Math.PI / 2);
+    geo.translate(X0 + W / 2, 0, Z0 + D / 2);
+    this.groundMat = this.lite
+      ? new MeshLambertMaterial({ map: albTex, emissiveMap: emTex, emissive: 0xffffff })
+      : new MeshStandardMaterial({ map: albTex, emissiveMap: emTex, emissive: 0xffffff, roughness: 0.95, metalness: 0 });
+    const ground = new Mesh(geo, this.groundMat);
+    ground.receiveShadow = this.tier === 'high';
+    this.scene.add(ground);
+    // Far ground to the horizon (fog hides the seam).
+    const farMat = this.lite ? new MeshLambertMaterial({ color: 0x2a2a30 }) : new MeshStandardMaterial({ color: 0x2a2a30, roughness: 1 });
+    this.farGround = new Mesh(new PlaneGeometry(2400, 2400).rotateX(-Math.PI / 2).translate(0, -0.05, 0), farMat);
+    this.scene.add(this.farGround);
+  }
+
+  private buildRoad(): void {
+    const segs = 420;
+    const width = 7;
+    const pos: number[] = [];
+    const uv: number[] = [];
+    const idx: number[] = [];
+    const curb: number[] = [];
+    const p = new Vector3();
+    const t = new Vector3();
+    let len = 0;
+    const prev = new Vector3();
+    for (let i = 0; i <= segs; i++) {
+      const u = i / segs;
+      this.curve.getPointAt(u, p);
+      this.curve.getTangentAt(u, t);
+      if (i) len += prev.distanceTo(p);
+      prev.copy(p);
+      const nx = -t.z;
+      const nz = t.x;
+      pos.push(p.x + (nx * width) / 2, 0.04, p.z + (nz * width) / 2, p.x - (nx * width) / 2, 0.04, p.z - (nz * width) / 2);
+      uv.push(0, len / 8, 1, len / 8);
+      for (const s of [1, -1]) {
+        const o = width / 2 + 0.55;
+        curb.push(p.x + nx * (o + 0.6) * s, 0.16, p.z + nz * (o + 0.6) * s, p.x + nx * (o - 0.6) * s, 0.16, p.z + nz * (o - 0.6) * s);
+      }
+      if (i < segs) {
+        const a = i * 2;
+        idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+      }
+    }
+    const g = new BufferGeometry();
+    g.setAttribute('position', new BufferAttribute(new Float32Array(pos), 3));
+    g.setAttribute('uv', new BufferAttribute(new Float32Array(uv), 2));
+    g.setIndex(idx);
+    g.computeVertexNormals();
+    const c = document.createElement('canvas');
+    c.width = 128;
+    c.height = 256;
+    const x = c.getContext('2d')!;
+    x.fillStyle = '#26262b';
+    x.fillRect(0, 0, 128, 256);
+    const rr = rng(7);
+    for (let i = 0; i < 900; i++) {
+      x.fillStyle = `rgba(${rr() < 0.5 ? '255,255,255' : '0,0,0'},0.05)`;
+      x.fillRect(rr() * 128, rr() * 256, 2, 2);
+    }
+    x.fillStyle = '#d9d4c4';
+    x.fillRect(5, 0, 3, 256);
+    x.fillRect(120, 0, 3, 256);
+    x.fillStyle = '#e8c35a';
+    x.fillRect(61, 0, 2, 256);
+    x.fillRect(65, 0, 2, 256);
+    x.fillStyle = '#d9d4c4';
+    x.fillRect(32, 0, 2, 120);
+    x.fillRect(94, 0, 2, 120);
+    const tex = new CanvasTexture(c);
+    tex.wrapS = tex.wrapT = RepeatWrapping;
+    tex.colorSpace = SRGBColorSpace;
+    tex.anisotropy = 8;
+    const m = this.lite ? new MeshLambertMaterial({ map: tex }) : new MeshStandardMaterial({ map: tex, roughness: 0.7, metalness: 0.05 });
+    const road = new Mesh(g, m);
+    road.receiveShadow = this.tier === 'high';
+    this.scene.add(road);
+    const cg = new BufferGeometry();
+    cg.setAttribute('position', new BufferAttribute(new Float32Array(curb), 3));
+    const cidx: number[] = [];
+    for (let i = 0; i < segs; i++) {
+      for (let s = 0; s < 2; s++) {
+        const a = i * 4 + s * 2;
+        const b = a + 4;
+        cidx.push(a, a + 1, b, a + 1, b + 1, b);
+      }
+    }
+    cg.setIndex(cidx);
+    cg.computeVertexNormals();
+    const cm = this.lite ? new MeshLambertMaterial({ color: 0x8b8578, side: DoubleSide }) : new MeshStandardMaterial({ color: 0x8b8578, roughness: 0.9, side: DoubleSide });
+    const cmesh = new Mesh(cg, cm);
+    cmesh.receiveShadow = this.tier === 'high';
+    this.scene.add(cmesh);
+    this.roadLen = len;
+  }
+
+  private buildProjects(): void {
+    const glows: GlowSpec[] = [];
+    const up = new Vector3(0, 1, 0);
+    for (const lot of this.lots) {
+      const { group, b } = lot;
+      group.position.copy(lot.pos);
+      group.rotation.y = lot.az;
+      for (const m of b.accentMats) {
+        this.litInfo.set(m, { c: new Color(lot.accent), night: 1.9, day: 1.0 });
+      }
+      for (const bm of b.beams) this.beams.push(bm);
+      // Giant screen with the project's real screenshot (loaded after init).
+      const s = b.screen;
+      const sw = s.w;
+      const sh = sw * 0.5625;
+      const holder = new Group();
+      holder.position.set(s.x, s.y, s.z);
+      holder.rotation.y = s.ry ?? 0;
+      const frame = new Mesh(box(sw + 0.36, sh + 0.36, 0.22, 0, -0.18, -0.13), cityMat(0x1a1c22, this.lite, { roughness: 0.5 }));
+      frame.castShadow = this.tier === 'high';
+      holder.add(frame);
+      const edge = this.litMat(lot.accent, 1.6, 0.9);
+      holder.add(new Mesh(merge([box(sw + 0.44, 0.07, 0.05, 0, sh + 0.16, 0), box(sw + 0.44, 0.07, 0.05, 0, -0.23, 0)]), edge));
+      lot.screenMat.map = this.placeholderScreen(lot);
+      holder.add(new Mesh(new PlaneGeometry(sw, sh).translate(0, sh / 2, 0.005), lot.screenMat));
+      const kind = BUILDINGS[lot.slug]?.kind;
+      if (s.y > 0.6 && (kind === 'stadium' || kind === 'cake' || kind === 'observatory')) {
+        holder.add(new Mesh(merge([box(0.22, s.y, 0.22, -sw * 0.3, -s.y, -0.2), box(0.22, s.y, 0.22, sw * 0.3, -s.y, -0.2)]), cityMat(0x30333a, this.lite)));
+      }
+      group.add(holder);
+      for (const [x, y, z] of b.extraLights) {
+        const v = new Vector3(x, y, z).applyAxisAngle(up, lot.az).add(lot.pos);
+        const high = y > 12;
+        glows.push({ p: [v.x, v.y, v.z], c: high ? 0xff3030 : 0xffb050, s: high ? 0.7 : 1.0, blink: high ? 0.5 + lot.index * 0.07 : 0, day: 0.4 });
+      }
+      this.scene.add(group);
+      lot.sign.position.set(lot.pos.x, b.signY + 0.6, lot.pos.z);
+      lot.sign.rotation.y = lot.az;
+      this.scene.add(lot.sign);
+      this.drawSign(lot);
+      group.updateMatrixWorld(true);
+      lot.box.setFromObject(group).expandByScalar(0.5);
+    }
+    this.addGlow(glows);
+  }
+
+  private placeholderScreen(lot: Lot): CanvasTexture {
+    const c = document.createElement('canvas');
+    c.width = 512;
+    c.height = 288;
+    const g = c.getContext('2d')!;
+    const grd = g.createLinearGradient(0, 0, 512, 288);
+    grd.addColorStop(0, '#0b0f1e');
+    grd.addColorStop(1, css(lot.accent) + '55');
+    const name = this.opts.projects[lot.index].name;
+    drawNeon(c, name, lot.accent, { lang: this.lang });
+    g.globalCompositeOperation = 'destination-over';
+    g.fillStyle = grd;
+    g.fillRect(0, 0, 512, 288);
+    const t = new CanvasTexture(c);
+    t.colorSpace = SRGBColorSpace;
+    return t;
+  }
+
+  private loadScreens(): void {
+    const loader = new TextureLoader();
+    const size = this.tier === 'high' ? 1280 : 640;
+    for (const lot of this.lots) {
+      const img = this.opts.projects[lot.index].image;
+      if (!img) continue;
+      loader.load(`${img}-${size}.webp`, (tex) => {
+        tex.colorSpace = SRGBColorSpace;
+        tex.anisotropy = 8;
+        const old = lot.screenMat.map;
+        lot.screenMat.map = tex;
+        lot.screenMat.needsUpdate = true;
+        old?.dispose();
+        this.disposables.push(tex);
+      });
+    }
   }
 
   private drawSign(lot: Lot): void {
-    const c = lot.signCanvas;
-    const g = c.getContext('2d')!;
-    const day = this.theme === 'light';
     const name = this.opts.projects[lot.index].name;
-    const num = String(lot.index + 1).padStart(2, '0');
-    g.clearRect(0, 0, c.width, c.height);
-    const ar = this.lang === 'ar';
-    const font = ar ? '"IBM Plex Sans Arabic", system-ui, sans-serif' : '"Space Grotesk", system-ui, sans-serif';
-    let size = 104;
-    g.font = `700 ${size}px ${font}`;
-    const maxW = 800;
-    while (g.measureText(name).width > maxW && size > 40) {
-      size -= 4;
-      g.font = `700 ${size}px ${font}`;
-    }
-    const tw = g.measureText(name).width;
-    const pad = 46;
-    const numW = 120;
-    const w = Math.min(c.width - 16, tw + pad * 2 + numW);
-    const x0 = (c.width - w) / 2;
-    const y0 = 34;
-    const h = 188;
-    const accent = hex(day ? lot.accentDay : lot.accent);
-    g.save();
-    g.beginPath();
-    g.roundRect(x0, y0, w, h, 34);
-    if (day) {
-      g.fillStyle = 'rgba(255,255,255,0.96)';
-      g.shadowColor = 'rgba(40,30,10,0.25)';
-      g.shadowBlur = 18;
-      g.shadowOffsetY = 6;
-      g.fill();
-      g.shadowColor = 'transparent';
-      g.lineWidth = 8;
-      g.strokeStyle = accent;
-      g.stroke();
-    } else {
-      g.fillStyle = 'rgba(6,10,24,0.72)';
-      g.fill();
-      g.shadowColor = accent;
-      g.shadowBlur = 28;
-      g.lineWidth = 7;
-      g.strokeStyle = accent;
-      g.stroke();
-      g.stroke();
-    }
-    g.restore();
-    // number chip
-    const numX = ar ? x0 + w - pad - numW + 30 : x0 + pad - 6;
-    g.font = `600 52px "JetBrains Mono", ui-monospace, monospace`;
-    g.textBaseline = 'middle';
-    g.textAlign = 'left';
-    g.fillStyle = accent;
-    g.fillText(num, numX, y0 + h / 2 + 4);
-    // name
-    g.font = `700 ${size}px ${font}`;
-    g.textAlign = ar ? 'right' : 'left';
-    g.direction = ar ? 'rtl' : 'ltr';
-    const nx = ar ? x0 + w - pad - numW : x0 + pad + numW - 6;
-    if (day) {
-      g.fillStyle = '#121a2e';
-      g.fillText(name, nx, y0 + h / 2 + (ar ? 10 : 6));
-    } else {
-      g.shadowColor = accent;
-      g.shadowBlur = 30;
-      g.fillStyle = '#ffffff';
-      g.fillText(name, nx, y0 + h / 2 + (ar ? 10 : 6));
-      g.shadowBlur = 12;
-      g.fillText(name, nx, y0 + h / 2 + (ar ? 10 : 6));
-    }
+    const n = String(this.lots.length).padStart(2, '0');
+    drawNeon(lot.signCanvas, name, lot.accent, { lang: this.lang, panel: true, day: this.dayTarget > 0.5, sub: `${String(lot.index + 1).padStart(2, '0')} / ${n}` });
     lot.signTex.needsUpdate = true;
   }
 
-  private heroCanvas?: HTMLCanvasElement;
-  private heroTex?: CanvasTexture;
+  private buildLandmarks(): void {
+    const glows: GlowSpec[] = [];
+    const up = new Vector3(0, 1, 0);
+    const shadows = this.tier === 'high';
+    // --- Signal Tower (hero): setback glass shaft, lit crown, antenna, searchlights, the neon name.
+    const T = this.towerPos;
+    const tg = new Group();
+    tg.position.copy(T);
+    tg.rotation.y = this.azBase;
+    const tb = cityMat(0x2e3446, this.lite, { glass: true, roughness: 0.3, metalness: 0.4 });
+    const stone = cityMat(0xcfc6b6, this.lite, { windows: true });
+    const parts: [BufferGeometry, Material][] = [
+      [box(9.5, 5, 8.5), stone],
+      [box(6.4, 22, 6.4, 0, 5), tb],
+      [box(5.2, 8, 5.2, 0, 27), tb],
+      [box(3.6, 3, 3.6, 0, 35), tb],
+      [cyl(0.1, 0.22, 7, 6, 0, 38), cityMat(0x30333a, this.lite)],
+    ];
+    for (const [g, m] of parts) {
+      const mesh = new Mesh(g, m);
+      mesh.castShadow = shadows;
+      mesh.receiveShadow = true;
+      tg.add(mesh);
+    }
+    const crown = this.litMat(0x5ff4ff, 2.2, 1.0);
+    const bars = (w: number, y: number, t: number) => [box(w, t, t, 0, y, w / 2), box(w, t, t, 0, y, -w / 2), box(t, t, w, w / 2, y, 0), box(t, t, w, -w / 2, y, 0)];
+    tg.add(new Mesh(merge([...bars(6.6, 27, 0.18), ...bars(5.4, 35, 0.16), ...bars(3.8, 38, 0.14)]), crown));
+    glows.push({ p: [T.x, 45.2, T.z], c: 0xff2a2a, s: 1.1, blink: 0.3, day: 0.6 });
+    this.heroCanvas = document.createElement('canvas');
+    this.heroCanvas.width = 1024;
+    this.heroCanvas.height = 512;
+    this.heroTex = new CanvasTexture(this.heroCanvas);
+    this.heroTex.colorSpace = SRGBColorSpace;
+    this.heroTex.anisotropy = 4;
+    this.disposables.push(this.heroTex);
+    this.heroSignMat = new MeshBasicMaterial({ map: this.heroTex, transparent: true, depthWrite: false, toneMapped: false });
+    const hs = new Mesh(new PlaneGeometry(12, 6), this.heroSignMat);
+    hs.position.set(0, 17.5, 3.35);
+    hs.renderOrder = 8;
+    tg.add(hs);
+    this.scene.add(tg);
+    this.drawHeroSign();
+    for (const col of [0x5ff4ff, 0xe290ff]) {
+      const cone = new ConeGeometry(3.4, 140, 24, 1, true);
+      cone.translate(0, -70, 0);
+      cone.rotateX(Math.PI);
+      const bm = beamMat(col, 0.2);
+      this.beams.push({ mat: bm, night: 0.2, day: 0 });
+      const m = new Mesh(cone, bm);
+      m.position.set(T.x, 38, T.z);
+      m.renderOrder = 5;
+      m.frustumCulled = false;
+      this.searchlights.push(m);
+      this.scene.add(m);
+    }
+
+    // --- Cairo Tower on Gezira island.
+    const cx = -18;
+    const cz = (NILE.z0 + NILE.z1) / 2;
+    const isl = new Mesh(new CylinderGeometry(1, 1.15, 0.6, 32).scale(13, 1, 3.2).translate(cx, 0.05, cz), cityMat(0x4d6a3b, this.lite));
+    isl.receiveShadow = true;
+    this.scene.add(isl);
+    const ct = cairoTowerGeo();
+    const lat = document.createElement('canvas');
+    lat.width = 128;
+    lat.height = 512;
+    const lg = lat.getContext('2d')!;
+    lg.fillStyle = '#000';
+    lg.fillRect(0, 0, 128, 512);
+    lg.strokeStyle = '#fff';
+    lg.lineWidth = 3;
+    for (let i = -16; i < 40; i++) {
+      lg.beginPath();
+      lg.moveTo(i * 16, 0);
+      lg.lineTo(i * 16 + 256, 512);
+      lg.moveTo(i * 16, 0);
+      lg.lineTo(i * 16 - 256, 512);
+      lg.stroke();
+    }
+    const latTex = new CanvasTexture(lat);
+    latTex.wrapS = latTex.wrapT = RepeatWrapping;
+    latTex.repeat.set(3, 2);
+    this.disposables.push(latTex);
+    this.cairoMat = this.lite
+      ? new MeshLambertMaterial({ color: 0xcdbfa8, emissive: 0xff7a3a, emissiveMap: latTex })
+      : new MeshStandardMaterial({ color: 0xb9ab94, emissive: 0xff7a3a, emissiveMap: latTex, roughness: 0.8 });
+    const shaft = new Mesh(ct.shaft.translate(cx, 0.3, cz), this.cairoMat);
+    shaft.castShadow = shadows;
+    const deck = new Mesh(ct.deck.translate(cx, 0.3, cz), cityMat(0xd8cdb8, this.lite));
+    deck.castShadow = shadows;
+    this.scene.add(shaft, deck);
+    this.scene.add(new Mesh(new TorusGeometry(2.12, 0.1, 6, 24).rotateX(Math.PI / 2).translate(cx, 27.7, cz), this.litMat(0x5ff4ff, 2.4, 0.8)));
+    glows.push({ p: [cx, 35, cz], c: 0xff2a2a, s: 1.0, blink: 0.7, day: 0.6 });
+
+    // --- Mosques with lit minaret balconies (green, as across Cairo at night).
+    const mosqueStone = cityMat(0xe2d3b5, this.lite);
+    const ringMat = this.litMat(0x5cff9a, 2.4, 0.7);
+    this.mosqueSpots.forEach(([x, z], i) => {
+      const mg = mosqueGeo(i % 2 ? 1 : 2);
+      const rot = (i * 1.3) % (Math.PI * 2);
+      const body = new Mesh(mg.body, mosqueStone);
+      body.position.set(x, 0, z);
+      body.rotation.y = rot;
+      body.castShadow = shadows;
+      body.receiveShadow = true;
+      const rings = new Mesh(mg.rings, ringMat);
+      rings.position.copy(body.position);
+      rings.rotation.y = rot;
+      this.scene.add(body, rings);
+      for (const [tx, ty, tz] of mg.tips) {
+        const v = new Vector3(tx, ty, tz).applyAxisAngle(up, rot);
+        glows.push({ p: [x + v.x, ty, z + v.z], c: 0x6dffa8, s: 0.8, day: 0.1 });
+      }
+    });
+
+    // --- Pyramids in the desert, with a night light show.
+    this.pyramidMat = cityMat(0xd9b37a, this.lite, { roughness: 0.95 });
+    for (const [x, z, s] of [[70, -12, 16], [86, 4, 12.5], [76, 20, 7]] as const) {
+      const pg = new ConeGeometry(s * 0.72, s, 4, 1);
+      pg.rotateY(Math.PI / 4);
+      pg.translate(x, s / 2, z);
+      const pm = new Mesh(pg, this.pyramidMat);
+      pm.castShadow = shadows;
+      pm.receiveShadow = true;
+      this.scene.add(pm);
+    }
+    [0x5ff4ff, 0xe290ff, 0xffc36b].forEach((col, i) => {
+      const cone = new ConeGeometry(4, 34, 20, 1, true);
+      cone.translate(0, -17, 0);
+      cone.rotateX(Math.PI);
+      const bm = beamMat(col, 0.28);
+      this.beams.push({ mat: bm, night: 0.28, day: 0 });
+      const m = new Mesh(cone, bm);
+      m.position.set(64 + i * 9, 0.2, 2 + i * 4);
+      m.renderOrder = 5;
+      this.showBeams.push(m);
+      this.scene.add(m);
+    });
+    this.addGlow(glows);
+  }
 
   private drawHeroSign(): void {
-    if (!this.heroCanvas) {
-      this.heroCanvas = document.createElement('canvas');
-      this.heroCanvas.width = 1024;
-      this.heroCanvas.height = 512;
-      this.heroTex = new CanvasTexture(this.heroCanvas);
-      this.heroTex.colorSpace = SRGBColorSpace;
-      this.disposables.push(this.heroTex);
-    }
     const c = this.heroCanvas;
     const g = c.getContext('2d')!;
-    const day = this.theme === 'light';
     g.clearRect(0, 0, c.width, c.height);
     const [en, ar] = this.opts.heroSign;
-    const cyan = day ? '#00808c' : '#5ff4ff';
-    const mag = day ? '#9b35c9' : '#e290ff';
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.save();
-    g.beginPath();
-    g.roundRect(40, 40, 944, 432, 40);
-    g.fillStyle = day ? 'rgba(255,255,255,0.94)' : 'rgba(6,10,24,0.65)';
-    g.fill();
-    g.lineWidth = 8;
-    g.strokeStyle = cyan;
-    if (!day) {
-      g.shadowColor = cyan;
-      g.shadowBlur = 30;
-    }
-    g.stroke();
-    g.restore();
-    const line = (text: string, y: number, font: string, color: string) => {
-      g.font = font;
-      if (day) {
-        g.fillStyle = color;
-        g.fillText(text, 512, y);
-        return;
-      }
-      g.shadowColor = color;
-      g.shadowBlur = 34;
-      g.fillStyle = '#ffffff';
-      g.fillText(text, 512, y);
-      g.shadowBlur = 10;
-      g.fillText(text, 512, y);
-      g.shadowBlur = 0;
-    };
-    line(en.toUpperCase(), 190, '700 118px "Space Grotesk", system-ui, sans-serif', day ? '#121a2e' : cyan);
-    line(ar, 345, '700 128px "IBM Plex Sans Arabic", system-ui, sans-serif', day ? mag : mag);
-    this.heroTex!.needsUpdate = true;
+    const main = this.lang === 'ar' ? ar : en;
+    const alt = this.lang === 'ar' ? en : ar;
+    const top = document.createElement('canvas');
+    top.width = 1024;
+    top.height = 300;
+    drawNeon(top, main, 0x5ff4ff, { lang: this.lang });
+    const bot = document.createElement('canvas');
+    bot.width = 1024;
+    bot.height = 210;
+    drawNeon(bot, alt, 0xe290ff, { lang: this.lang === 'ar' ? 'en' : 'ar' });
+    g.drawImage(top, 0, 0);
+    g.drawImage(bot, 0, 290);
+    this.heroTex.needsUpdate = true;
   }
 
-  private makeBuilding(
-    kind: BuildingKind,
-    def: { body: number; bodyNight: number; accent: number; accentDay: number },
-    accentMats: (MeshBasicMaterial | LineBasicMaterial)[],
-  ): { group: Group; height: number } {
-    const g = new Group();
-    const body = this.reg(cityMat(def.body, { windows: true }), def.body, def.bodyNight);
-    const plain = this.reg(cityMat(def.body), def.body, def.bodyNight);
-    const neon = () => {
-      const m = new MeshBasicMaterial({ color: def.accent });
-      accentMats.push(m);
-      return m;
-    };
-    const edgeMat = new LineBasicMaterial({ color: def.accent, transparent: true, opacity: 0.9 });
-    accentMats.push(edgeMat);
-    const box = (w: number, h: number, d: number, x: number, y: number, z: number, mat: Material = body, edges = true) => {
-      const geo = new BoxGeometry(w, h, d);
-      const m = new Mesh(geo, mat);
-      m.position.set(x, y + h / 2, z);
-      m.castShadow = m.receiveShadow = true;
-      g.add(m);
-      if (edges) {
-        const e = new LineSegments(new EdgesGeometry(geo), edgeMat);
-        e.position.copy(m.position);
-        g.add(e);
-      }
-      return m;
-    };
-    const strip = (w: number, h: number, d: number, x: number, y: number, z: number) => {
-      const m = new Mesh(new BoxGeometry(w, h, d), neon());
-      m.position.set(x, y, z);
-      g.add(m);
-      return m;
-    };
-    const plaza = new Mesh(new CylinderGeometry(4.6, 4.8, 0.18, 6), this.reg(cityMat(0xe9dcc2), 0xe9dcc2, 0x232a40));
-    plaza.position.y = 0.09;
-    plaza.receiveShadow = true;
-    g.add(plaza);
-    let height = 6;
-
-    switch (kind) {
-      case 'stepped': {
-        box(5, 6, 5, 0, 0, 0);
-        box(3.8, 5, 3.8, 0, 6, 0);
-        box(2.6, 4, 2.6, 0, 11, 0);
-        const ant = new Mesh(new CylinderGeometry(0.06, 0.1, 3, 5), neon());
-        ant.position.set(0, 16.5, 0);
-        g.add(ant);
-        strip(5.05, 0.18, 5.05, 0, 6, 0);
-        strip(3.85, 0.18, 3.85, 0, 11, 0);
-        height = 18;
-        break;
-      }
-      case 'twist': {
-        const levels = 11;
-        for (let i = 0; i < levels; i++) {
-          const m = box(3.8, 1.25, 3.8, 0, i * 1.3, 0, body, false);
-          m.rotation.y = i * 0.12;
-          const sl = strip(3.9, 0.08, 3.9, 0, i * 1.3 + 1.27, 0);
-          sl.rotation.y = i * 0.12;
-        }
-        height = levels * 1.3;
-        break;
-      }
-      case 'office': {
-        box(7, 7.5, 4.2, 0, 0, 0);
-        for (let i = 1; i < 5; i++) strip(7.06, 0.1, 4.26, 0, i * 1.5, 0);
-        box(2.4, 1.2, 2, 1.8, 7.5, 0.4, plain);
-        height = 9;
-        break;
-      }
-      case 'stadium': {
-        const pitch = new Mesh(new BoxGeometry(5.6, 0.12, 3.6), this.reg(cityMat(0x5fae4e), 0x5fae4e, 0x1e4a34));
-        pitch.position.y = 0.25;
-        g.add(pitch);
-        const ring = new Mesh(new TorusGeometry(4, 0.9, 6, 24), plain);
-        ring.scale.set(1, 0.72, 1.6);
-        ring.rotation.x = Math.PI / 2;
-        ring.position.y = 0.9;
-        ring.castShadow = true;
-        g.add(ring);
-        const rim = new Mesh(new TorusGeometry(4.1, 0.08, 4, 32), neon());
-        rim.rotation.x = Math.PI / 2;
-        rim.scale.set(1, 0.72, 1);
-        rim.position.y = 1.55;
-        g.add(rim);
-        for (const [x, z] of [
-          [-4, -2.6],
-          [4, -2.6],
-          [-4, 2.6],
-          [4, 2.6],
-        ]) {
-          const pole = new Mesh(new CylinderGeometry(0.07, 0.09, 4.2, 5), plain);
-          pole.position.set(x, 2.1, z);
-          g.add(pole);
-          strip(0.9, 0.35, 0.2, x, 4.3, z);
-        }
-        // Floodlights wash the pitch at night.
-        const wash = new Mesh(
-          new PlaneGeometry(7.5, 5.5),
-          new MeshBasicMaterial({ color: 0xd8f6ff, map: this.glowTex, transparent: true, depthWrite: false, blending: AdditiveBlending }),
-        );
-        wash.rotation.x = -Math.PI / 2;
-        wash.position.y = 0.34;
-        this.glowMats.push({ mat: wash.material as MeshBasicMaterial, night: 0.75, day: 0 });
-        g.add(wash);
-        const fg = new BufferGeometry();
-        fg.setAttribute('position', new BufferAttribute(new Float32Array([-4, 4.5, -2.6, 4, 4.5, -2.6, -4, 4.5, 2.6, 4, 4.5, 2.6]), 3));
-        const fm = new PointsMaterial({ color: 0xe8fbff, map: this.glowTex, transparent: true, depthWrite: false, blending: AdditiveBlending });
-        this.glowMats.push({ mat: fm, size: 2.2, night: 1, day: 0 });
-        g.add(new Points(fg, fm));
-        height = 4.5;
-        break;
-      }
-      case 'dome-tower': {
-        const c = new Mesh(new CylinderGeometry(2, 2.2, 9, 12), body);
-        c.position.y = 4.5;
-        c.castShadow = c.receiveShadow = true;
-        g.add(c);
-        const dome = new Mesh(new SphereGeometry(2, 12, 6, 0, Math.PI * 2, 0, Math.PI / 2), plain);
-        dome.position.y = 9;
-        g.add(dome);
-        const band = new Mesh(new CylinderGeometry(2.04, 2.04, 0.2, 12), neon());
-        band.position.y = 9;
-        g.add(band);
-        const band2 = new Mesh(new CylinderGeometry(2.14, 2.14, 0.16, 12), neon());
-        band2.position.y = 4.5;
-        g.add(band2);
-        height = 11;
-        break;
-      }
-      case 'cake': {
-        const tiers: [number, number][] = [
-          [3.2, 2],
-          [2.4, 1.7],
-          [1.6, 1.5],
-        ];
-        let y = 0;
-        for (const [r, h] of tiers) {
-          const m = new Mesh(new CylinderGeometry(r, r, h, 16), plain);
-          m.position.y = y + h / 2;
-          m.castShadow = m.receiveShadow = true;
-          g.add(m);
-          const icing = new Mesh(new CylinderGeometry(r + 0.06, r + 0.06, 0.22, 16), neon());
-          icing.position.y = y + h;
-          g.add(icing);
-          y += h;
-        }
-        const candle = new Mesh(new CylinderGeometry(0.12, 0.12, 0.9, 6), plain);
-        candle.position.y = y + 0.45;
-        g.add(candle);
-        const flame = new Mesh(new SphereGeometry(0.2, 6, 4), new MeshBasicMaterial({ color: 0xffc35c }));
-        flame.position.y = y + 1.05;
-        g.add(flame);
-        height = y + 1.3;
-        break;
-      }
-      case 'observatory': {
-        const c = new Mesh(new CylinderGeometry(2.6, 2.8, 2.6, 14), body);
-        c.position.y = 1.3;
-        c.castShadow = c.receiveShadow = true;
-        g.add(c);
-        const dome = new Mesh(new SphereGeometry(2.6, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2), plain);
-        dome.position.y = 2.6;
-        dome.castShadow = true;
-        g.add(dome);
-        const slit = strip(0.5, 0.1, 5.3, 0, 4.2, 0);
-        slit.rotation.x = 0.55;
-        const scope = new Mesh(new CylinderGeometry(0.25, 0.35, 3, 8), neon());
-        scope.position.set(0, 4.6, 1.1);
-        scope.rotation.x = 0.8;
-        g.add(scope);
-        height = 5.5;
-        break;
-      }
-      case 'billboard': {
-        box(2.6, 10, 2.6, 0, 0, 0);
-        const screen = new Mesh(new BoxGeometry(5.2, 3, 0.3), neon());
-        screen.position.set(0, 9, 1.5);
-        g.add(screen);
-        const inner = new Mesh(new PlaneGeometry(4.7, 2.5), this.reg(cityMat(0x1a1f33), 0x1a1f33, 0x0b0f1d));
-        inner.position.set(0, 9, 1.66);
-        g.add(inner);
-        height = 11;
-        break;
-      }
-      case 'campus': {
-        box(3.2, 9, 3.2, -2.3, 0, 0);
-        box(3.2, 7, 3.2, 2.3, 0, 0);
-        box(1.6, 0.8, 1.4, 0, 5.2, 0, plain);
-        strip(1.62, 0.1, 1.42, 0, 6, 0);
-        box(9, 0.5, 4.4, 0, 0, 0, plain, false);
-        height = 10;
-        break;
-      }
+  private buildNile(r: () => number): void {
+    const g = new PlaneGeometry(1600, NILE.z1 - NILE.z0 + 0.4, 1, 1);
+    g.rotateX(-Math.PI / 2);
+    g.translate(0, 0.06, (NILE.z0 + NILE.z1) / 2);
+    this.scene.add(new Mesh(g, this.water));
+    const glows: GlowSpec[] = [];
+    const deckMat = cityMat(0x7d7569, this.lite);
+    for (const bx of [-50, 26]) {
+      const parts = [box(5, 0.7, NILE.z1 - NILE.z0 + 8, bx, 1.3, (NILE.z0 + NILE.z1) / 2), box(5.4, 0.5, 0.25, bx, 2, NILE.z0 - 4), box(5.4, 0.5, 0.25, bx, 2, NILE.z1 + 4)];
+      for (let z = NILE.z0 + 1.5; z < NILE.z1; z += 3.4) parts.push(box(0.9, 1.4, 1.2, bx, 0, z));
+      const bridge = new Mesh(merge(parts), deckMat);
+      bridge.castShadow = this.tier === 'high';
+      bridge.receiveShadow = true;
+      this.scene.add(bridge);
+      for (let z = NILE.z0 - 3; z <= NILE.z1 + 3; z += 2.6) for (const s of [-2.4, 2.4]) glows.push({ p: [bx + s, 3, z], c: 0xffc78a, s: 0.5, day: 0.05 });
     }
-    return { group: g, height };
+    for (let x = -160; x < 160; x += 7) {
+      glows.push({ p: [x, 3.2, NILE.z1 + 1.6], c: 0xffc78a, s: 0.5, day: 0.05 });
+      glows.push({ p: [x + 3.5, 3.2, NILE.z0 - 1.6], c: 0xffc78a, s: 0.5, day: 0.05 });
+    }
+    this.addGlow(glows);
+    // Feluccas drifting on the Nile.
+    const n = this.tier === 'high' ? 12 : 7;
+    const fm = cityMat(0xffffff, this.lite, { vertexColors: true });
+    fm.side = DoubleSide;
+    const boats = new InstancedMesh(feluccaGeo(), fm, n);
+    boats.castShadow = this.tier === 'high';
+    boats.frustumCulled = false;
+    const data = Array.from({ length: n }, (_, i) => ({ x: -120 + (i / n) * 240 + r() * 10, z: NILE.z0 + 2 + r() * (NILE.z1 - NILE.z0 - 4), v: (r() < 0.5 ? -1 : 1) * (0.5 + r() * 0.7), ph: r() * 10 }));
+    this.scene.add(boats);
+    const lights = glowPoints(this.glowTex, data.map(() => ({ p: [0, 0, 0] as [number, number, number], c: 0xffb35c, s: 0.6, day: 0 })));
+    this.glowSets.push(lights);
+    this.scene.add(lights);
+    this.boats = { mesh: boats, lights, data };
   }
 
-  private landmarks(occupied: { x: number; z: number; r: number }[]): void {
-    const s = this.scene;
-    // The "Signal Tower" carrying the hero neon sign (both scripts).
-    const [towerX, tz] = this.freeSpot(this.lang === 'ar' ? 6 : -6, -17.5, 4, occupied);
-    const body = this.reg(cityMat(0xe3dccd, { windows: true }), 0xe3dccd, 0x232b45);
-    const t1 = new Mesh(new BoxGeometry(5, 14, 5), body);
-    t1.position.set(towerX, 7, tz);
-    t1.castShadow = t1.receiveShadow = true;
-    s.add(t1);
-    const t2 = new Mesh(new BoxGeometry(3.4, 4, 3.4), body);
-    t2.position.set(towerX, 16, tz);
-    t2.castShadow = true;
-    s.add(t2);
-    occupied.push({ x: towerX, z: tz, r: 5 });
-    this.drawHeroSign();
-    this.heroSign = new Sprite(new SpriteMaterial({ map: this.heroTex!, transparent: true, depthWrite: false }));
-    this.heroSign.scale.set(16, 8, 1);
-    this.heroSign.position.set(towerX, 23.5, tz);
-    this.heroSign.renderOrder = 11;
-    s.add(this.heroSign);
-
-    // A mosque with two minarets: domes are the Cairo skyline.
-    const [mx, mz] = this.freeSpot(this.lang === 'ar' ? -20 : 20, -16, 5, occupied);
-    const stone = this.reg(cityMat(0xeadbbd), 0xeadbbd, 0x2a2c46);
-    const hall = new Mesh(new BoxGeometry(6, 2.6, 6), stone);
-    hall.position.set(mx, 1.3, mz);
-    hall.castShadow = hall.receiveShadow = true;
-    const dome = new Mesh(new SphereGeometry(2.4, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2), this.reg(cityMat(0x7fb7a4), 0x7fb7a4, 0x2c4a58));
-    dome.position.set(mx, 2.6, mz);
-    dome.castShadow = true;
-    s.add(hall, dome);
-    for (const dx of [-3.3, 3.3]) {
-      const mn = new Mesh(new CylinderGeometry(0.35, 0.45, 8, 8), stone);
-      mn.position.set(mx + dx, 4, mz - 2.6);
-      mn.castShadow = true;
-      const top = new Mesh(new ConeGeometry(0.45, 1.3, 8), stone);
-      top.position.set(mx + dx, 8.65, mz - 2.6);
-      const balc = new Mesh(new CylinderGeometry(0.62, 0.62, 0.16, 8), new MeshBasicMaterial({ color: 0x7dffb2 }));
-      balc.position.set(mx + dx, 6.3, mz - 2.6);
-      s.add(mn, top, balc);
-    }
-    occupied.push({ x: mx, z: mz, r: 5.5 });
-  }
-
-  /** Slides a landmark along X until it clears project lots and the road. */
-  private freeSpot(x: number, z: number, r: number, occupied: { x: number; z: number; r: number }[]): [number, number] {
-    for (let i = 0; i < 40; i++) {
-      const cx = x + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * 1.5;
-      const clear = !occupied.some((o) => (o.x - cx) ** 2 + (o.z - z) ** 2 < (o.r + r) ** 2) && !this.nearRoad(cx, z, r + 3.4);
-      if (clear) return [cx, z];
-    }
-    return [x, z];
-  }
-
-  private cairoTower(x: number, z: number): void {
-    const s = this.scene;
-    const lattice = this.reg(cityMat(0xd9a77a), 0xd9a77a, 0x40355a);
-    const shaft = new Mesh(new CylinderGeometry(0.55, 1.05, 13, 12), lattice);
-    shaft.position.set(x, 6.6, z);
-    shaft.castShadow = true;
-    const pod = new Mesh(new CylinderGeometry(1.25, 0.8, 1.6, 12), lattice);
-    pod.position.set(x, 13.8, z);
-    const lotus = new Mesh(new CylinderGeometry(1.5, 1.1, 0.5, 12), lattice);
-    lotus.position.set(x, 14.8, z);
-    const glow = new Mesh(new CylinderGeometry(1.27, 1.27, 0.35, 12), new MeshBasicMaterial({ color: 0x5ff4ff }));
-    glow.position.set(x, 13.6, z);
-    const ant = new Mesh(new CylinderGeometry(0.05, 0.08, 3.2, 5), lattice);
-    ant.position.set(x, 16.6, z);
-    const tip = new Mesh(new SphereGeometry(0.16, 6, 4), new MeshBasicMaterial({ color: 0xff5a5a }));
-    tip.position.set(x, 18.2, z);
-    s.add(shaft, pod, lotus, glow, ant, tip);
-  }
-
-  private nearRoad(x: number, z: number, d: number): boolean {
-    // Coarse distance check against sampled road points.
-    const pts = this.roadPts ?? (this.roadPts = this.curve.getSpacedPoints(220));
-    const d2 = d * d;
-    for (const p of pts) {
-      const dx = p.x - x;
-      const dz = p.z - z;
-      if (dx * dx + dz * dz < d2) return true;
-    }
-    return false;
-  }
-  private roadPts?: Vector3[];
-
-  private filler(r: () => number, occupied: { x: number; z: number; r: number }[]): void {
-    const cell = 3.3;
-    const spots: { x: number; z: number; w: number; d: number; h: number }[] = [];
-    const halfW = SLAB.w / 2 - 2.5;
-    const zMin = NILE.z1 + 2.5;
-    const zMax = SLAB.d / 2 - 2.5;
-    for (let x = -halfW; x <= DESERT_X - 3; x += cell) {
-      for (let z = zMin; z <= zMax; z += cell) {
-        const jx = x + (r() - 0.5) * 0.6;
-        const jz = z + (r() - 0.5) * 0.6;
-        if (r() < 0.24) continue;
-        if (this.nearRoad(jx, jz, 4.9)) continue;
-        if (occupied.some((o) => (o.x - jx) ** 2 + (o.z - jz) ** 2 < o.r * o.r)) continue;
-        // Keep the camera's line of sight to every stop clear: low blocks in front of a lot.
-        const shadowed = this.lots.some((l) => jz > l.pos.z && Math.abs(jx - l.pos.x - (jz - l.pos.z) * 0.53) < 8 && jz - l.pos.z < 22);
-        // Taller downtown in the middle, low along the edges.
-        const center = 1 - Math.min(1, Math.abs(jx) / 70);
-        const back = jz < 0 ? 1.25 : 0.8;
-        let h = (1.4 + r() * r() * 9 * center + r() * 2) * back;
-        if (shadowed) h = Math.min(h, 1.6 + r() * 1.2);
-        spots.push({ x: jx, z: jz, w: 2 + r() * 0.9, d: 2 + r() * 0.9, h });
+  private buildStreetLife(r: () => number): void {
+    const n = this.lampSpots.length;
+    const poles = new InstancedMesh(lampGeo(), cityMat(0x2c2f36, this.lite), n);
+    const glows: GlowSpec[] = [];
+    const t = new Vector3();
+    const p = new Vector3();
+    this.lampSpots.forEach(([x, z], i) => {
+      const u = this.nearestU(x, z);
+      this.curve.getPointAt(u, p);
+      // Arm points towards the road.
+      const ang = Math.atan2(-(p.z - z), p.x - x);
+      this.dummy.position.set(x, 0, z);
+      this.dummy.rotation.set(0, ang, 0);
+      this.dummy.scale.setScalar(1);
+      this.dummy.updateMatrix();
+      poles.setMatrixAt(i, this.dummy.matrix);
+      glows.push({ p: [x + Math.cos(ang) * 0.8, 3.3, z - Math.sin(ang) * 0.8], c: 0xffc27a, s: 0.55, day: 0.04 });
+    });
+    poles.castShadow = this.tier === 'high';
+    this.scene.add(poles);
+    this.addGlow(glows);
+    // Palms: along the road, the corniche, parks and Gezira.
+    const spots: [number, number, number][] = [];
+    for (let u = 0.01; u < 0.99; u += 0.0125) {
+      this.curve.getPointAt(u + 0.006, p);
+      this.curve.getTangentAt(u + 0.006, t);
+      for (const side of [1, -1]) {
+        const x = p.x - t.z * 5.6 * side;
+        const z = p.z + t.x * 5.6 * side;
+        if (Math.abs(z - (NILE.z0 + NILE.z1) / 2) < 8 || !this.isFree(x, z, 0.6)) continue;
+        if (r() < 0.75) spots.push([x, z, 0.85 + r() * 0.4]);
       }
     }
-    const count = this.tier === 'low' ? Math.floor(spots.length * 0.7) : spots.length;
-    const geo = new BoxGeometry(1, 1, 1);
-    geo.translate(0, 0.5, 0);
-    const mat = cityMat(0xffffff, { windows: true, rise: true });
-    this.reg(mat, 0xffffff, 0x58648f);
-    const mesh = new InstancedMesh(geo, mat, count);
-    mesh.castShadow = mesh.receiveShadow = this.tier === 'high';
-    const palette = [0xe8d9bd, 0xd9c09a, 0xcfa98a, 0xe9e4da, 0xc8b8a4, 0xdcc7a8, 0xb9a48c, 0xe2cfb5];
-    const col = new Color();
-    const tanks: Vector3[] = [];
-    for (let i = 0; i < count; i++) {
-      const sp = spots[i];
-      this.dummy.position.set(sp.x, 0, sp.z);
-      this.dummy.rotation.set(0, 0, 0);
-      this.dummy.scale.set(sp.w, sp.h, sp.d);
+    for (let x = -150; x < 150; x += 5 + r() * 4) {
+      spots.push([x, NILE.z1 + 2.8, 0.9 + r() * 0.5]);
+      if (r() < 0.6) spots.push([x + 2, NILE.z0 - 2.8, 0.9 + r() * 0.5]);
+    }
+    for (const [x, z] of this.parks) for (let k = 0; k < 3; k++) spots.push([x + (r() - 0.5) * 3.4, z + (r() - 0.5) * 3.4, 0.7 + r() * 0.4]);
+    for (let k = 0; k < 14; k++) spots.push([-18 + (r() - 0.5) * 22, (NILE.z0 + NILE.z1) / 2 + (r() - 0.5) * 4, 0.7 + r() * 0.3]);
+    const palms = new InstancedMesh(palmGeo(), cityMat(0xffffff, this.lite, { vertexColors: true }), spots.length);
+    spots.forEach(([x, z, s], i) => {
+      this.dummy.position.set(x, 0, z);
+      this.dummy.rotation.set(0, r() * Math.PI * 2, 0);
+      this.dummy.scale.setScalar(s);
+      this.dummy.updateMatrix();
+      palms.setMatrixAt(i, this.dummy.matrix);
+    });
+    palms.castShadow = this.tier === 'high';
+    this.scene.add(palms);
+  }
+
+  private buildCars(r: () => number): void {
+    const n = this.tier === 'high' ? 60 : this.tier === 'low' ? 34 : 22;
+    const lanes = [1.0, 2.6, -1.0, -2.6];
+    const data: Car[] = Array.from({ length: n }, () => {
+      const lane = lanes[Math.floor(r() * 4)];
+      return { t: r(), speed: (5 + r() * 4) * (lane > 0 ? 1 : -1), lane };
+    });
+    const body = new InstancedMesh(carGeo(), cityMat(0xffffff, this.lite, { vertexColors: true, roughness: 0.4, metalness: 0.3 }), n);
+    const cols = [0xf2f2f2, 0xf2f2f2, 0x1d1f24, 0xb8bcc4, 0x9b2a2a, 0x2a4b8a, 0xe8c547, 0xf2f2f2];
+    const c = new Color();
+    for (let i = 0; i < n; i++) body.setColorAt(i, c.set(cols[Math.floor(r() * cols.length)]));
+    body.castShadow = this.tier === 'high';
+    const head = new InstancedMesh(merge([box(0.08, 0.14, 0.18, 0.86, 0.3, 0.26), box(0.08, 0.14, 0.18, 0.86, 0.3, -0.26)]), this.litMat(0xfff3d6, 4, 1.2), n);
+    const tail = new InstancedMesh(merge([box(0.08, 0.12, 0.2, -0.86, 0.32, 0.26), box(0.08, 0.12, 0.2, -0.86, 0.32, -0.26)]), this.litMat(0xff2a2a, 3.2, 0.9), n);
+    const tg = new PlaneGeometry(1, 1);
+    tg.rotateX(-Math.PI / 2);
+    const trailR = new InstancedMesh(tg, trailMat(0xff3a2a, 0.9), n);
+    const trailW = new InstancedMesh(tg.clone(), trailMat(0xffe7b8, 0.45), n);
+    for (const m of [body, head, tail, trailR, trailW]) m.frustumCulled = false;
+    trailR.renderOrder = trailW.renderOrder = 4;
+    this.scene.add(body, head, tail, trailR, trailW);
+    this.cars = { body, head, tail, trailR, trailW, data };
+  }
+
+  private buildHighlight(): void {
+    const cone = new ConeGeometry(2.4, 120, 24, 1, true);
+    cone.translate(0, -60, 0);
+    cone.rotateX(Math.PI);
+    this.activeBeamMat = beamMat(0x5ff4ff, 0.3);
+    this.activeBeam = new Mesh(cone, this.activeBeamMat);
+    this.activeBeam.renderOrder = 5;
+    this.activeBeam.visible = false;
+    this.activeBeam.frustumCulled = false;
+    this.scene.add(this.activeBeam);
+    this.activeRingMat = new MeshBasicMaterial({ color: 0x5ff4ff, transparent: true, opacity: 0.8, toneMapped: false, depthWrite: false });
+    this.activeRing = new Mesh(new TorusGeometry(1, 0.03, 6, 64).rotateX(Math.PI / 2), this.activeRingMat);
+    this.activeRing.visible = false;
+    this.scene.add(this.activeRing);
+  }
+
+  private buildPost(): void {
+    if (this.lite) return;
+    const high = this.tier === 'high';
+    const composer = new EffectComposer(this.renderer, { frameBufferType: HalfFloatType, multisampling: high ? 4 : 0 });
+    composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloom = new BloomEffect({ mipmapBlur: true, luminanceThreshold: 0.9, luminanceSmoothing: 0.25, intensity: 1.0, radius: 0.68, levels: high ? 7 : 5 });
+    if (high) {
+      this.tilt = new TiltShiftEffect({ focusArea: 0.72, feather: 0.3, offset: 0.02, kernelSize: KernelSize.SMALL, resolutionScale: 0.5 });
+      composer.addPass(new EffectPass(this.camera, this.tilt));
+    }
+    const tone = new ToneMappingEffect({ mode: ToneMappingMode.ACES_FILMIC });
+    const vignette = new VignetteEffect({ offset: 0.32, darkness: 0.58 });
+    const noise = new NoiseEffect({ premultiply: true, blendFunction: BlendFunction.SCREEN });
+    noise.blendMode.opacity.value = 0.045;
+    composer.addPass(new EffectPass(this.camera, this.bloom, tone, vignette, noise));
+    composer.setSize(this.width, this.height, false);
+    this.composer = composer;
+  }
+
+  /* ---------------------------------------------------------------- per frame */
+
+  private frame(dt: number, time: number): void {
+    U.uTime.value = time;
+    if (this.intro < 1) {
+      this.intro = MathUtils.clamp(this.intro + dt / 3.8, 0, 1);
+      U.uRise.value = smooth(this.intro * 1.35);
+      U.uOrigin.value = [this.towerPos.x, this.towerPos.z];
+      this.lots.forEach((lot, i) => {
+        const k = smooth((this.intro - 0.3 - i * 0.035) * 2.4);
+        lot.group.scale.y = Math.max(0.001, k);
+        lot.sign.visible = k > 0.98;
+      });
+      const late = this.intro > 0.82;
+      if (this.tanks) this.tanks.visible = late;
+      if (this.acs) this.acs.visible = late;
+      if (this.antennas) this.antennas.visible = late;
+    }
+    const litIntro = this.playIntro ? smooth((this.intro - 0.45) * 2.2) : 1;
+    if (Math.abs(this.dayP - this.dayTarget) > 0.0005) {
+      const was = this.dayP > 0.5;
+      this.dayP = damp(this.dayP, this.dayTarget, 1.5, dt);
+      if (Math.abs(this.dayP - this.dayTarget) < 0.002) this.dayP = this.dayTarget;
+      this.applyTheme(this.dayP);
+      if (was !== this.dayP > 0.5) for (const lot of this.lots) this.drawSign(lot);
+    }
+    // Windows switch on one by one as the sun goes down.
+    U.uLit.value = litIntro * MathUtils.clamp(1.25 - this.dayP * 1.6, 0, 1);
+
+    this.u = damp(this.u, this.uTarget, 4.2, dt);
+    this.pointerS.x = damp(this.pointerS.x, this.pointer.x, 2.5, dt);
+    this.pointerS.y = damp(this.pointerS.y, this.pointer.y, 2.5, dt);
+    this.updateCamera(dt, time);
+    this.updateLots(dt, time);
+    this.updateCars(dt);
+    this.updateFx(dt, time);
+    if (this.composer) this.composer.render(dt);
+    else this.renderer.render(this.scene, this.camera);
+  }
+
+  private dir(az: number, el: number, dist: number): Vector3 {
+    return new Vector3(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)).multiplyScalar(dist);
+  }
+
+  private computeKeys(): void {
+    const aspect = this.width / this.height;
+    const portrait = aspect < 0.8;
+    const n = this.lots.length;
+    const keys: Key[] = [];
+    let hsx = 0;
+    let hsy = 0;
+    if (this.heroSide === 'left') hsx = 0.2;
+    else if (this.heroSide === 'right') hsx = -0.2;
+    else if (this.heroSide === 'top') hsy = -0.26;
+    const T = this.towerPos;
+    const heroTgt = portrait ? new Vector3(T.x, 19, T.z) : new Vector3(T.x - 18 * Math.sign(this.azBase), 21, T.z);
+    const heroDist = portrait ? 125 : aspect < 1.2 ? 175 : 165;
+    keys.push({ tgt: heroTgt, pos: heroTgt.clone().add(this.dir(this.azBase + 0.05 * Math.sign(this.azBase), (portrait ? 13 : 9.5) * DEG, heroDist)), sx: hsx, sy: hsy });
+    for (let i = 0; i < n; i++) {
+      const lot = this.lots.find((l) => l.index === i)!;
+      const side = this.sides[i];
+      const sx = side === 'left' ? 0.21 : side === 'right' ? -0.21 : 0;
+      const sy = side === 'bottom' ? 0.21 : 0;
+      const tgt = new Vector3(lot.pos.x, lot.b.focusY, lot.pos.z);
+      const dist = MathUtils.clamp(lot.b.height * 1.55 + 30, 40, 70) * (portrait ? 1.5 : aspect < 1.2 ? 1.22 : 1);
+      const el = (lot.b.height > 15 ? 25 : 30) * DEG;
+      keys.push({ tgt, pos: tgt.clone().add(this.dir(lot.az, el, dist)), sx, sy });
+    }
+    const endTgt = new Vector3(0, 4, -8);
+    keys.push({ tgt: endTgt, pos: endTgt.clone().add(this.dir(this.azBase - 0.15 * Math.sign(this.azBase), 34 * DEG, portrait ? 215 : 165)), sx: 0, sy: portrait ? 0.06 : 0 });
+    this.keys = keys;
+    this.keysDirty = false;
+  }
+
+  private cr(out: Vector3, p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, t: number): Vector3 {
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const f = (a: number, b: number, c: number, d: number) => 0.5 * (2 * b + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+    return out.set(f(p0.x, p1.x, p2.x, p3.x), f(p0.y, p1.y, p2.y, p3.y), f(p0.z, p1.z, p2.z, p3.z));
+  }
+
+  private updateCamera(dt: number, time: number): void {
+    if (this.keysDirty) this.computeKeys();
+    const K = this.keys;
+    const last = K.length - 1;
+    const s = MathUtils.clamp(this.u + 1, 0, last);
+    const i = Math.min(Math.floor(s), last - 1);
+    const a = s - i;
+    const e = easeInOut(a);
+    const k = (j: number) => K[MathUtils.clamp(j, 0, last)];
+    const pos = this.cr(new Vector3(), k(i - 1).pos, k(i).pos, k(i + 1).pos, k(i + 2).pos, e);
+    const tgt = this.cr(new Vector3(), k(i - 1).tgt, k(i).tgt, k(i + 1).tgt, k(i + 2).tgt, e);
+    let sx = MathUtils.lerp(k(i).sx, k(i + 1).sx, e);
+    let sy = MathUtils.lerp(k(i).sy, k(i + 1).sy, e);
+    // Between two stops the camera rises and pulls back: a crane move, not a slide.
+    if (i >= 1 && i < last - 1) {
+      const sw = Math.sin(Math.PI * a);
+      pos.add(this.tmp.copy(pos).sub(tgt).multiplyScalar(0.22 * sw));
+      pos.y += 6 * sw;
+    }
+    // Finale: a slow drift around the city.
+    if (s > last - 1) {
+      const w = smooth((s - (last - 1)) * 1.2);
+      const d = this.tmp.copy(pos).sub(tgt);
+      d.applyAxisAngle(new Vector3(0, 1, 0), Math.sin(time * 0.05) * 0.22 * w);
+      pos.copy(tgt).add(d);
+    }
+    // Intro: start high above and spiral down into the hero view.
+    if (this.intro < 1) {
+      const ip = easeInOut(this.intro);
+      const ipos = tgt.clone().add(this.dir(this.azBase + 0.9 * Math.sign(this.azBase), 68 * DEG, 260));
+      pos.lerpVectors(ipos, pos, ip);
+    }
+    if (this.explore) {
+      tgt.copy(this.orbit.tgt);
+      pos.copy(this.orbit.tgt).add(this.dir(this.orbit.az, this.orbit.el, this.orbit.dist));
+      sx = 0;
+      sy = 0;
+    } else {
+      const d = pos.distanceTo(tgt);
+      const right = this.tmp.set(Math.cos(this.azBase), 0, -Math.sin(this.azBase));
+      pos.addScaledVector(right, this.pointerS.x * d * 0.03);
+      pos.y += this.pointerS.y * d * 0.02;
+    }
+    if (this.firstCam) {
+      this.camPos.copy(pos);
+      this.camTgt.copy(tgt);
+      this.camSX = sx;
+      this.camSY = sy;
+      this.firstCam = false;
+    } else {
+      const l = 6.5;
+      this.camPos.x = damp(this.camPos.x, pos.x, l, dt);
+      this.camPos.y = damp(this.camPos.y, pos.y, l, dt);
+      this.camPos.z = damp(this.camPos.z, pos.z, l, dt);
+      this.camTgt.x = damp(this.camTgt.x, tgt.x, l, dt);
+      this.camTgt.y = damp(this.camTgt.y, tgt.y, l, dt);
+      this.camTgt.z = damp(this.camTgt.z, tgt.z, l, dt);
+      this.camSX = damp(this.camSX, sx, 5, dt);
+      this.camSY = damp(this.camSY, sy, 5, dt);
+    }
+    this.settle = this.camPos.distanceTo(pos) + Math.abs(this.u - this.uTarget) * 10 + Math.abs(this.camSX - sx) * 50;
+    this.camera.position.copy(this.camPos);
+    this.camera.lookAt(this.camTgt);
+    if (Math.abs(this.camSX) > 0.001 || Math.abs(this.camSY) > 0.001) {
+      this.camera.setViewOffset(this.width, this.height, -this.camSX * this.width, this.camSY * this.height, this.width, this.height);
+    } else if (this.camera.view?.enabled) this.camera.clearViewOffset();
+    if (this.tilt) {
+      const dist = this.camPos.distanceTo(this.camTgt);
+      this.tilt.focusArea = this.explore ? 0.95 : MathUtils.clamp(0.55 + dist / 400, 0.62, 0.9);
+      this.tilt.offset = -this.camSY * 0.9;
+    }
+    if (this.key.castShadow) {
+      this.key.target.position.set(this.camTgt.x, 0, this.camTgt.z);
+      this.key.position.copy(this.key.target.position).add(this.keyDir);
+    }
+  }
+
+  private updateLots(dt: number, time: number): void {
+    const night = 1 - this.dayP;
+    for (const lot of this.lots) {
+      const target = lot.index === this.active ? 1 : lot.index === this.hover ? 0.7 : 0;
+      lot.glow = damp(lot.glow, target, 5, dt);
+      const gain = MathUtils.lerp(1.0, 1.9, night) + lot.glow * MathUtils.lerp(0.4, 1.6, night);
+      for (const m of lot.b.accentMats) m.color.setHex(lot.accent).multiplyScalar(gain);
+      lot.signMat.color.setScalar(MathUtils.lerp(1, 1.45, night) + lot.glow * 0.5 * night);
+      lot.sign.scale.setScalar(1 + lot.glow * 0.08);
+      lot.sign.position.y = lot.b.signY + 0.6 + lot.glow * 0.5 + Math.sin(time * 1.6 + lot.index) * 0.08;
+      lot.screenMat.color.setScalar(MathUtils.lerp(1.0, 1.08, night) + lot.glow * 0.12);
+    }
+    const act = this.lots.find((l) => l.index === this.active);
+    this.activeBeam.visible = !!act && night > 0.05;
+    this.activeRing.visible = !!act;
+    if (act) {
+      this.activeBeam.position.set(act.pos.x, act.b.height + 0.4, act.pos.z);
+      this.activeBeamMat.uniforms['uColor'].value.setHex(act.accent);
+      this.activeBeamMat.uniforms['uOpacity'].value = 0.3 * night * act.glow;
+      const rr = act.b.footprint * 0.95 + Math.sin(time * 2.2) * 0.25;
+      this.activeRing.position.set(act.pos.x, 0.22, act.pos.z);
+      this.activeRing.scale.set(rr, 1, rr);
+      this.activeRingMat.color.setHex(act.accent).multiplyScalar(MathUtils.lerp(0.9, 2.2, night));
+      this.activeRingMat.opacity = 0.85 * act.glow;
+    }
+  }
+
+  private updateCars(dt: number): void {
+    const { body, head, tail, trailR, trailW, data } = this.cars;
+    const p = this.tmp;
+    const t = this.tmp2;
+    data.forEach((c, i) => {
+      c.t = (c.t + (c.speed * dt) / this.roadLen + 1) % 1;
+      this.curve.getPointAt(c.t, p);
+      this.curve.getTangentAt(c.t, t);
+      const x = p.x - t.z * c.lane;
+      const z = p.z + t.x * c.lane;
+      const yaw = Math.atan2(-t.z, t.x) + (c.speed < 0 ? Math.PI : 0);
+      this.dummy.position.set(x, 0.12, z);
+      this.dummy.rotation.set(0, yaw, 0);
+      this.dummy.scale.setScalar(1);
+      this.dummy.updateMatrix();
+      body.setMatrixAt(i, this.dummy.matrix);
+      head.setMatrixAt(i, this.dummy.matrix);
+      tail.setMatrixAt(i, this.dummy.matrix);
+      const fx = Math.cos(yaw);
+      const fz = -Math.sin(yaw);
+      const L = 4.2;
+      this.dummy.position.set(x - fx * (0.85 + L / 2), 0.09, z - fz * (0.85 + L / 2));
+      this.dummy.rotation.set(0, yaw + Math.PI, 0);
+      this.dummy.scale.set(L, 1, 0.75);
+      this.dummy.updateMatrix();
+      trailR.setMatrixAt(i, this.dummy.matrix);
+      this.dummy.position.set(x + fx * 2.25, 0.08, z + fz * 2.25);
+      this.dummy.rotation.set(0, yaw, 0);
+      this.dummy.scale.set(2.8, 1, 1.4);
+      this.dummy.updateMatrix();
+      trailW.setMatrixAt(i, this.dummy.matrix);
+    });
+    for (const m of [body, head, tail, trailR, trailW]) m.instanceMatrix.needsUpdate = true;
+  }
+
+  private updateFx(dt: number, time: number): void {
+    const night = 1 - this.dayP;
+    this.searchlights.forEach((m, i) => {
+      const a = time * 0.35 + i * Math.PI;
+      m.rotation.set(0.42 * Math.cos(a), 0, 0.42 * Math.sin(a) * (i ? 1 : -1));
+      m.visible = night > 0.02 && this.intro > 0.85;
+    });
+    this.showBeams.forEach((m, i) => {
+      m.rotation.set(0.25 * Math.sin(time * 0.4 + i), 0, 0.5 + 0.3 * Math.sin(time * 0.3 + i * 2));
+      m.visible = night > 0.02;
+    });
+    const hue = (time * 0.04) % 1;
+    this.pyramidMat.emissive.setHSL(hue, 0.8, 0.5).multiplyScalar(0.12 * night);
+    this.cairoMat.emissive.setHSL((hue + 0.5) % 1, 0.7, 0.5).multiplyScalar(0.55 * night);
+    const { mesh, lights, data } = this.boats;
+    const lp = lights.geometry.getAttribute('position') as BufferAttribute;
+    data.forEach((b, i) => {
+      b.x += b.v * dt;
+      if (b.x > 150) b.x = -150;
+      if (b.x < -150) b.x = 150;
+      const bob = Math.sin(time * 1.2 + b.ph) * 0.06;
+      this.dummy.position.set(b.x, 0.1 + bob, b.z);
+      this.dummy.rotation.set(Math.sin(time + b.ph) * 0.04, b.v > 0 ? 0 : Math.PI, Math.sin(time * 0.8 + b.ph) * 0.03);
+      this.dummy.scale.setScalar(1);
       this.dummy.updateMatrix();
       mesh.setMatrixAt(i, this.dummy.matrix);
-      mesh.setColorAt(i, col.setHex(palette[Math.floor(r() * palette.length)]));
-      if (r() < 0.45) tanks.push(new Vector3(sp.x + (r() - 0.5) * sp.w * 0.5, sp.h, sp.z + (r() - 0.5) * sp.d * 0.5));
-    }
-    this.scene.add(mesh);
-    // Rooftop water tanks: very Cairo. They pop in once the intro has grown the buildings.
-    const tg = new CylinderGeometry(0.3, 0.3, 0.6, 6);
-    tg.translate(0, 0.3, 0);
-    this.tanks = new InstancedMesh(tg, this.reg(cityMat(0x9aa0aa), 0x9aa0aa, 0x3a4058), tanks.length);
-    tanks.forEach((p, i) => {
-      this.dummy.position.copy(p);
-      this.dummy.rotation.set(0, 0, 0);
-      this.dummy.scale.set(1, 1, 1);
-      this.dummy.updateMatrix();
-      this.tanks!.setMatrixAt(i, this.dummy.matrix);
+      lp.setXYZ(i, b.x + (b.v > 0 ? -1.3 : 1.3), 0.9 + bob, b.z);
     });
-    this.tanks.visible = false;
-    this.scene.add(this.tanks);
-  }
-  private tanks?: InstancedMesh;
-
-  private trees(r: () => number, occupied: { x: number; z: number; r: number }[]): void {
-    const spots: Vector3[] = [];
-    // Palms along the Nile bank and the corniche.
-    for (let x = -SLAB.w / 2 + 3; x < DESERT_X; x += 3.4 + r() * 2) spots.push(new Vector3(x, 0, NILE.z1 + 1.1));
-    // Along the road.
-    const p = new Vector3();
-    const t = new Vector3();
-    for (let i = 0; i < 70; i++) {
-      const u = r();
-      this.curve.getPointAt(u, p);
-      this.curve.getTangentAt(u, t);
-      const side = r() < 0.5 ? 1 : -1;
-      const x = p.x - t.z * 4.1 * side;
-      const z = p.z + t.x * 4.1 * side;
-      if (occupied.some((o) => (o.x - x) ** 2 + (o.z - z) ** 2 < (o.r - 1) ** 2)) continue;
-      spots.push(new Vector3(x, 0, z));
+    mesh.instanceMatrix.needsUpdate = true;
+    lp.needsUpdate = true;
+    if (this.heroSignMat) {
+      let on = 1;
+      if (this.intro < 0.78) on = 0;
+      else if (this.intro < 0.97) on = Math.sin(time * 47) > 0.1 ? 1 : 0.12;
+      else if (Math.sin(time * 37) * Math.sin(time * 3.1) > 0.985) on = 0.4;
+      this.heroSignMat.opacity = on;
+      this.heroSignMat.color.setScalar(MathUtils.lerp(1, 1.7, night));
     }
-    // Island palms.
-    for (let i = 0; i < 6; i++) spots.push(new Vector3(-36 + i * 2.2 + (i > 2 ? 3 : 0), 0.2, (NILE.z0 + NILE.z1) / 2 + (r() - 0.5) * 2));
-    const trunk = new InstancedMesh(new CylinderGeometry(0.08, 0.13, 1.8, 5), this.reg(cityMat(0x8a6a48), 0x8a6a48, 0x3a3048), spots.length);
-    const crownGeo = new ConeGeometry(0.95, 0.7, 6);
-    const crown = new InstancedMesh(crownGeo, this.reg(cityMat(0x4f9a52), 0x4f9a52, 0x1c4a3c), spots.length);
-    crown.castShadow = trunk.castShadow = this.tier === 'high';
-    spots.forEach((sp, i) => {
-      const h = 1.6 + r() * 0.8;
-      this.dummy.position.set(sp.x, sp.y + h / 2, sp.z);
-      this.dummy.rotation.set((r() - 0.5) * 0.15, 0, (r() - 0.5) * 0.15);
-      this.dummy.scale.set(1, h / 1.8, 1);
-      this.dummy.updateMatrix();
-      trunk.setMatrixAt(i, this.dummy.matrix);
-      this.dummy.position.set(sp.x, sp.y + h + 0.1, sp.z);
-      this.dummy.rotation.set(Math.PI, r() * 3, 0);
-      this.dummy.scale.set(1, 1, 1);
-      this.dummy.updateMatrix();
-      crown.setMatrixAt(i, this.dummy.matrix);
-    });
-    this.scene.add(trunk, crown);
   }
 
-  private carsBuild(r: () => number): void {
-    const n = this.tier === 'low' ? 10 : 18;
-    const body = new InstancedMesh(new BoxGeometry(1.05, 0.42, 0.56), cityMat(0xffffff), n);
-    const cabin = new InstancedMesh(new BoxGeometry(1, 0.32, 0.56), this.reg(cityMat(0xdfe6ef), 0xdfe6ef, 0x6a7896), n);
-    const colors = [0xf2c94c, 0xffffff, 0xe85d5d, 0x4a90e2, 0x2d2d36, 0xf2f2f2, 0xf2c94c];
-    const col = new Color();
-    const data: { t: number; speed: number; lane: number }[] = [];
-    for (let i = 0; i < n; i++) {
-      body.setColorAt(i, col.setHex(colors[i % colors.length]));
-      data.push({ t: r(), speed: 3.5 + r() * 3, lane: i % 2 ? 0.95 : -0.95 });
+  /** Night (0) -> dusk -> day (1): the theme switch plays as a sunset / sunrise. */
+  private applyTheme(p: number): void {
+    const e = smooth(p);
+    const night = 1 - e;
+    U.uNight.value = night;
+    const su = this.sky.uniforms;
+    ramp(su['uTop'].value, 0x050a24, 0x2b2c63, 0x3f7fdc, e);
+    ramp(su['uHorizon'].value, 0x24144c, 0xff8a5c, 0xa8c0da, e);
+    ramp(su['uHaze'].value, 0x7a2a6e, 0xff5a3a, 0x4a3820, e);
+    su['uStars'].value = MathUtils.clamp(1 - e * 1.8, 0, 1);
+    // Fog = the sky right at the horizon, so the city melts into the glow without a seam.
+    this.fog.color.copy(su['uHaze'].value).multiplyScalar(0.9).add(su['uHorizon'].value);
+    this.fog.density = MathUtils.lerp(0.0064, 0.0021, e);
+    const az = (MathUtils.lerp(196, 55, e) * Math.sign(this.azBase || 1)) * DEG + this.azBase;
+    const el = (e < 0.5 ? MathUtils.lerp(5, 1.5, e * 2) : MathUtils.lerp(1.5, 34, (e - 0.5) * 2)) * DEG;
+    this.keyDir.set(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)).multiplyScalar(140);
+    this.key.position.copy(this.key.target.position).add(this.keyDir);
+    su['uSunDir'].value = [this.keyDir.x, this.keyDir.y, this.keyDir.z];
+    ramp(su['uSunCol'].value, 0xdfe8ff, 0xff7a3a, 0xffe2b0, e);
+    const lam = this.lite ? 0.85 : 1;
+    ramp(this.key.color, 0x9ab0ff, 0xff9a5a, 0xffdcae, e);
+    this.key.intensity = MathUtils.lerp(1.1, 2.7, e) * lam * (e > 0.3 && e < 0.7 ? 0.8 : 1);
+    ramp(this.hemi.color, 0x3b4c9a, 0x9a6aa0, 0xcfe0ff, e);
+    ramp(this.hemi.groundColor, 0x5a3418, 0x6a3a30, 0xb59a78, e);
+    this.hemi.intensity = MathUtils.lerp(0.8, 1.15, e) * lam;
+    const wu = this.water.uniforms;
+    ramp(wu['uDeep'].value, 0x040c18, 0x2a2440, 0x2c6f86, e);
+    ramp(wu['uShallow'].value, 0x0a2232, 0x5a3a4a, 0x4a9aa8, e);
+    ramp(wu['uSky'].value, 0x120e2c, 0xff8a5c, 0x8fc0e8, e);
+    wu['fogColor'].value.copy(this.fog.color);
+    wu['fogDensity'].value = this.fog.density;
+    if (this.groundMat) this.groundMat.emissiveIntensity = night * 1.5;
+    if (this.farGround) ramp((this.farGround.material as MeshStandardMaterial).color, 0x2a2a30, 0x6a5a50, 0xc9ab80, e);
+    for (const m of this.lit) {
+      const info = this.litInfo.get(m)!;
+      m.color.copy(info.c).multiplyScalar(MathUtils.lerp(info.day, info.night, night));
     }
-    // Lane > 0 drives forward along the curve, lane < 0 drives back.
-    data.forEach((d) => {
-      if (d.lane < 0) d.speed = -d.speed;
-    });
-    body.castShadow = this.tier === 'high';
-    const lights = new Float32Array(n * 2 * 3);
-    const lc = new Float32Array(n * 2 * 3);
-    for (let i = 0; i < n; i++) {
-      lc.set([1, 0.93, 0.75], i * 6);
-      lc.set([1, 0.2, 0.25], i * 6 + 3);
-    }
-    const lg = new BufferGeometry();
-    lg.setAttribute('position', new BufferAttribute(lights, 3));
-    lg.setAttribute('color', new BufferAttribute(lc, 3));
-    const lm = new PointsMaterial({ vertexColors: true, map: this.glowTex, transparent: true, depthWrite: false, blending: AdditiveBlending });
-    this.glowMats.push({ mat: lm, size: 0.7, night: 1, day: 0.0 });
-    const pts = new Points(lg, lm);
-    pts.frustumCulled = false;
-    body.frustumCulled = cabin.frustumCulled = false;
-    this.scene.add(body, cabin, pts);
-    this.cars = { mesh: body, cabin, lights: pts, data };
-  }
-
-  private highlight(): void {
-    const g = new CylinderGeometry(1.1, 2.4, 60, 16, 1, true);
-    g.translate(0, 30, 0);
-    // Fade the beam towards the sky with vertex alpha baked into colour.
-    const pos = g.getAttribute('position') as BufferAttribute;
-    const cols = new Float32Array(pos.count * 3);
-    for (let i = 0; i < pos.count; i++) {
-      const k = 1 - pos.getY(i) / 60;
-      cols.set([k, k, k], i * 3);
-    }
-    g.setAttribute('color', new BufferAttribute(cols, 3));
-    this.beam = new Mesh(
-      g,
-      new MeshBasicMaterial({ color: 0x5ff4ff, vertexColors: true, transparent: true, opacity: 0, blending: AdditiveBlending, depthWrite: false, side: DoubleSide }),
-    );
-    this.beam.renderOrder = 5;
-    this.ring = new Mesh(
-      new TorusGeometry(5, 0.09, 4, 48),
-      new MeshBasicMaterial({ color: 0x5ff4ff, transparent: true, opacity: 0, depthWrite: false }),
-    );
-    this.ring.rotation.x = -Math.PI / 2;
-    this.scene.add(this.beam, this.ring);
+    for (const b of this.beams) b.mat.uniforms['uOpacity'].value = MathUtils.lerp(b.day, b.night, night);
+    for (const g of this.glowSets) (g.material as ShaderMaterial).uniforms['uGain'].value = this.lite ? 1.3 : 1;
+    if (this.bloom) this.bloom.intensity = MathUtils.lerp(0.3, 1.0, night);
   }
 }

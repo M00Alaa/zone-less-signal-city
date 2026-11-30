@@ -1,6 +1,7 @@
-import { ChangeDetectionStrategy, Component, DestroyRef, afterNextRender, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, afterNextRender, computed, inject, signal } from '@angular/core';
 import { CityCanvas } from './city-canvas';
 import { CityState } from './city-state';
+import { I18n } from '../core/i18n.service';
 
 type Nav = Navigator & { connection?: { saveData?: boolean }; deviceMemory?: number };
 
@@ -23,10 +24,19 @@ type Nav = Navigator & { connection?: { saveData?: boolean }; deviceMemory?: num
       <app-city-canvas />
     }
     <div class="city-scrim"></div>
+    @if (state.progress() >= 0 && !state.live()) {
+      <div class="city-loader">
+        <span class="city-loader__label">{{ i18n.ui().city.loading }}</span>
+        <b class="city-loader__pct" dir="ltr">{{ pct() }}%</b>
+        <i class="city-loader__bar"><i [style.transform]="'scaleX(' + state.progress() + ')'"></i></i>
+      </div>
+    }
   `,
 })
 export class CityStage {
   protected readonly state = inject(CityState);
+  protected readonly i18n = inject(I18n);
+  protected readonly pct = computed(() => Math.round(Math.max(0, this.state.progress()) * 100));
   protected readonly load = signal(false);
   /** No WebGL city on this device: keep the poster. */
   protected readonly off = signal(false);

@@ -71,6 +71,7 @@ import { CityState } from '../city/city-state';
             <article
               class="c-card"
               appReveal
+              [attr.data-num]="pad(k + 1)"
               [attr.data-accent]="pr.accent"
               [class.is-active]="state.active() === k"
               [class.is-hover]="state.hover() === k"
@@ -167,6 +168,20 @@ import { CityState } from '../city/city-state';
       </ol>
       <span class="c-hud__bar" aria-hidden="true"><i [style.transform]="'scaleX(' + (hudIndex() + 1) / projects.length + ')'"></i></span>
     </nav>
+
+    <div class="c-ctrl" [class.is-on]="state.live()" [class.is-explore]="state.explore()" role="group" [attr.aria-label]="city.controlsAria">
+      @if (state.explore()) {
+        <p class="c-ctrl__hint mono">{{ city.exploreHint }}</p>
+      }
+      <button type="button" class="c-ctrl__btn" [attr.aria-pressed]="state.sound()" (click)="state.sound.set(!state.sound())">
+        <span class="c-eq" [class.is-on]="state.sound()" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span class="c-ctrl__label">{{ city.sound }}</span>
+      </button>
+      <button type="button" class="c-ctrl__btn c-ctrl__btn--explore" [attr.aria-pressed]="state.explore()" (click)="state.explore.set(!state.explore())">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm3.5 5.5-2 5-5 2 2-5 5-2Z" /></svg>
+        <span class="c-ctrl__label">{{ state.explore() ? city.exploreExit : city.explore }}</span>
+      </button>
+    </div>
   `,
 })
 export class HomePage {
@@ -220,6 +235,11 @@ export class HomePage {
     const el = document.getElementById(id);
     if (!el) return;
     e.preventDefault();
+    const block = id.startsWith('stop-') ? 'center' : 'start';
+    if (this.state.scrollTo) {
+      this.state.scrollTo(el, block);
+      return;
+    }
     const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
     el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: id.startsWith('stop-') ? 'center' : 'start' });
   }
