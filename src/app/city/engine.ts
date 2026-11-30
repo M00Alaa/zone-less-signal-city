@@ -329,8 +329,35 @@ export class CityEngine {
       this.intro = 1;
       U.uRise.value = 1;
     }
-    this.build();
+  }
+
+  /**
+   * Builds the city in small slices, yielding to the main thread between them so scrolling stays
+   * responsive while it loads, then pre-compiles shaders in parallel where the GPU driver allows it.
+   */
+  async init(): Promise<void> {
+    const r = rng(20251130);
+    const occupied: { x: number; z: number; r: number }[] = [];
+    const steps = [
+      () => this.buildBase(r),
+      () => this.road(),
+      () => this.projects(occupied),
+      () => this.landmarks(occupied),
+      () => this.filler(r, occupied),
+      () => this.trees(r, occupied),
+      () => this.carsBuild(r),
+      () => this.highlight(),
+    ];
+    for (const step of steps) {
+      step();
+      await new Promise((res) => setTimeout(res, 0));
+    }
     this.applyTheme(this.dayP);
+    try {
+      await this.renderer.compileAsync(this.scene, this.camera);
+    } catch {
+      /* falls back to compiling on first render */
+    }
   }
 
   /* ---------------------------------------------------------------- public API */
@@ -472,11 +499,11 @@ export class CityEngine {
     const aspect = this.width / this.height;
     const portrait = aspect < 1;
     const worldW = this.viewH * aspect;
-    const zoom = portrait ? worldW / 64 : worldW / 128;
+    const zoom = portrait ? worldW / 64 : worldW / 112;
     let sx = 0;
     let sy = 0;
-    if (this.heroSide === 'left') sx = 0.16;
-    else if (this.heroSide === 'right') sx = -0.16;
+    if (this.heroSide === 'left') sx = 0.21;
+    else if (this.heroSide === 'right') sx = -0.21;
     else if (this.heroSide === 'bottom') sy = 0.2;
     else if (this.heroSide === 'top') sy = -0.2;
     return { target: new Vector3(portrait ? (this.lang === 'ar' ? 14 : -14) : 0, 0, -3), zoom, sx, sy };
@@ -725,8 +752,7 @@ export class CityEngine {
 
   /* ---------------------------------------------------------------- build */
 
-  private build(): void {
-    const r = rng(20251130);
+  private buildBase(r: () => number): void {
     const s = this.scene;
 
     // Diorama slab with earth layers.
@@ -790,14 +816,6 @@ export class CityEngine {
       s.add(this.sparkles);
     }
 
-    this.road();
-    const occupied: { x: number; z: number; r: number }[] = [];
-    this.projects(occupied);
-    this.landmarks(occupied);
-    this.filler(r, occupied);
-    this.trees(r, occupied);
-    this.carsBuild(r);
-    this.highlight();
   }
 
   private road(): void {

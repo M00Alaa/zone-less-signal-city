@@ -90,6 +90,11 @@ export class CityCanvas {
         } catch {
           return; // WebGL unavailable: the poster stays.
         }
+        await engine.init();
+        if (disposed) {
+          engine.dispose();
+          return;
+        }
         this.engine = engine;
         if (location.search.includes('city')) (window as unknown as { __city: CityEngine }).__city = engine;
         engine.setActive(this.state.active());
