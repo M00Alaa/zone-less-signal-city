@@ -153,14 +153,47 @@ export class CityCanvas {
 
         // Smooth, weighted scrolling (wheel / trackpad; touch stays native).
         gsap.registerPlugin(ScrollTrigger);
+        // No auto-refresh on window "load": late images finishing mid-scroll made ScrollTrigger reset the page
+        // to 0 to re-measure while Lenis was animating. We refresh explicitly once the city is live.
+        ScrollTrigger.config({ autoRefreshEvents: 'visibilitychange,DOMContentLoaded,resize' });
         const lenis = new Lenis({ lerp: 0.085, smoothWheel: true, wheelMultiplier: 0.9 });
         this.lenis = lenis;
         lenis.on('scroll', ScrollTrigger.update);
+
+        // Scroll guard: the page must never snap back to the top on its own. Anything that resets the
+        // document to ~0 without the visitor asking (a stray refresh, a late router/browser restore, a
+        // native smooth-scroll fighting Lenis) is undone immediately and Lenis is resynced to that spot.
+        let lastY = scrollY;
+        let intentAt = 0;
+        let restoring = false;
+        const intent = () => (intentAt = performance.now());
+        const guard = () => {
+          const y = scrollY;
+          if (restoring) {
+            restoring = false;
+            lastY = y;
+            return;
+          }
+          const yanked = y < 8 && lastY > innerHeight * 0.6 && performance.now() - intentAt > 700;
+          if (yanked && !this.state.explore()) {
+            restoring = true;
+            lenis.scrollTo(lastY, { immediate: true, force: true });
+            return;
+          }
+          lastY = y;
+        };
+        addEventListener('scroll', guard, { passive: true });
+        for (const e of ['keydown', 'pointerdown', 'touchstart'] as const) addEventListener(e, intent, { passive: true });
+        cleanups.push(() => {
+          removeEventListener('scroll', guard);
+          for (const e of ['keydown', 'pointerdown', 'touchstart'] as const) removeEventListener(e, intent);
+        });
         const tick = (t: number) => lenis.raf(t * 1000);
         gsap.ticker.add(tick);
         gsap.ticker.lagSmoothing(0);
         cleanups.push(() => gsap.ticker.remove(tick));
         this.state.scrollTo = (el, block) => {
+          intent();
           const offset = block === 'center' ? -(innerHeight - el.offsetHeight) / 2 : -72;
           lenis.scrollTo(el, { offset, duration: 1.9, easing: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2) });
         };

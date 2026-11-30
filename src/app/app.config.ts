@@ -17,7 +17,9 @@ export const appConfig: ApplicationConfig = {
       routes,
       withComponentInputBinding(),
       withViewTransitions({ skipInitialTransition: true }),
-      withInMemoryScrolling({ scrollPositionRestoration: 'top', anchorScrolling: 'enabled' }),
+      // Scroll-to-top is handled in App for real navigations only: the router's own reset also fired on the
+      // initial (hydration) navigation and could yank a visitor who had already started scrolling back to the top.
+      withInMemoryScrolling({ scrollPositionRestoration: 'disabled', anchorScrolling: 'enabled' }),
     ),
     provideClientHydration(withEventReplay()),
     { provide: IMAGE_LOADER, useValue: localImageLoader },
