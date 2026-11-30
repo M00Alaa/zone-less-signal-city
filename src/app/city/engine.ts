@@ -56,8 +56,8 @@ import {
   KernelSize,
   NoiseEffect,
   RenderPass,
-  SMAAEffect,
-  SMAAPreset,
+  Effect,
+  FXAAEffect,
   TiltShiftEffect,
   ToneMappingEffect,
   ToneMappingMode,
@@ -93,6 +93,23 @@ export interface CityOptions {
 }
 
 const DEG = Math.PI / 180;
+
+/**
+ * Clamps the HDR scene colour before bloom. A single NaN / Inf / negative pixel (possible on some GPU
+ * drivers) would otherwise be spread by the bloom mip chain into black blocks that blink on and off.
+ */
+class SanitizeEffect extends Effect {
+  constructor() {
+    super(
+      'SanitizeEffect',
+      `void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
+  vec3 c = inputColor.rgb;
+  if (!(c.r == c.r) || !(c.g == c.g) || !(c.b == c.b)) c = vec3(0.0);
+  outputColor = vec4(min(max(c, vec3(0.0)), vec3(48.0)), 1.0);
+}`,
+    );
+  }
+}
 const LOW_KINDS: BuildingKind[] = ['stadium', 'cake', 'observatory'];
 
 interface Lot {
@@ -205,7 +222,7 @@ void main(){
 export class CityEngine {
   private readonly renderer: WebGLRenderer;
   readonly scene = new Scene();
-  readonly camera = new PerspectiveCamera(30, 1, 0.5, 1400);
+  readonly camera = new PerspectiveCamera(30, 1, 1.5, 1800);
   private composer?: EffectComposer;
   private bloom?: BloomEffect;
   private tilt?: TiltShiftEffect;
@@ -267,6 +284,8 @@ export class CityEngine {
   private errors = 0;
   private failed = false;
   private frames = 0;
+  private healthDone = false;
+  private postDropped = false;
   private readonly bornAt = performance.now();
   /** How far the camera still has to travel (screenshot tooling waits for this). */
   settle = 1;
@@ -540,14 +559,19 @@ export class CityEngine {
         gl.readPixels(Math.floor((w * i) / 6), Math.floor((h * j) / 6), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
         max = Math.max(max, px[0], px[1], px[2]);
       }
-    if (max > 6) return;
+    if (this.healthDone) return;
+    if (max > 6) {
+      this.healthDone = true; // decided once: never re-check or toggle later
+      return;
+    }
     if (this.composer) {
       console.warn('[city] black frame with post-processing; falling back to direct rendering');
       this.composer.dispose();
       this.composer = undefined;
+      this.postDropped = true;
       this.renderer.toneMapping = ACESFilmicToneMapping;
-      this.frames = 0;
     } else {
+      this.healthDone = true;
       console.warn('[city] black frame; showing the poster');
       this.fail();
     }
@@ -768,6 +792,7 @@ export class CityEngine {
     const palette = [0xd8c3a0, 0xcf9f78, 0xd9b07a, 0xd2aaa0, 0xe6dac4, 0xb4ada2, 0xa86a52, 0xc8b89c, 0xe2c9a6, 0x9c8f80];
     const mat = cityMat(0xffffff, this.lite, { windows: true, rise: true });
     const mesh = new InstancedMesh(box(1, 1, 1), mat, parcels.length);
+    mesh.frustumCulled = false;
     const c = new Color();
     parcels.forEach((q, i) => {
       this.dummy.position.set(q.x, 0, q.z);
@@ -801,6 +826,7 @@ export class CityEngine {
     const inst = (g: BufferGeometry, m: Material, list: { x: number; y: number; z: number; s: number }[]) => {
       const im = new InstancedMesh(g, m, Math.max(1, list.length));
       im.count = list.length;
+      im.frustumCulled = false;
       list.forEach((q, i) => {
         this.dummy.position.set(q.x, q.y, q.z);
         this.dummy.rotation.set(0, q.s * 7, 0);
@@ -817,6 +843,7 @@ export class CityEngine {
     this.acs = inst(box(0.9, 0.55, 0.6), cityMat(0x8f949c, this.lite), acs);
     const am = new InstancedMesh(cyl(0.04, 0.06, 1, 5), cityMat(0x30333a, this.lite), Math.max(1, antennas.length));
     am.count = antennas.length;
+    am.frustumCulled = false;
     antennas.forEach((a, i) => {
       this.dummy.position.set(a.x, a.y, a.z);
       this.dummy.rotation.set(0, 0, 0);
@@ -962,7 +989,7 @@ export class CityEngine {
     this.scene.add(ground);
     // Far ground to the horizon (fog hides the seam).
     const farMat = this.lite ? new MeshLambertMaterial({ color: 0x2a2a30 }) : new MeshStandardMaterial({ color: 0x2a2a30, roughness: 1 });
-    this.farGround = new Mesh(new PlaneGeometry(2400, 2400).rotateX(-Math.PI / 2).translate(0, -0.05, 0), farMat);
+    this.farGround = new Mesh(new PlaneGeometry(2400, 2400).rotateX(-Math.PI / 2).translate(0, -0.9, 0), farMat);
     this.scene.add(this.farGround);
   }
 
@@ -1337,6 +1364,7 @@ export class CityEngine {
   private buildStreetLife(r: () => number): void {
     const n = this.lampSpots.length;
     const poles = new InstancedMesh(lampGeo(), cityMat(0x2c2f36, this.lite), n);
+    poles.frustumCulled = false;
     const glows: GlowSpec[] = [];
     const t = new Vector3();
     const p = new Vector3();
@@ -1374,6 +1402,7 @@ export class CityEngine {
     for (const [x, z] of this.parks) for (let k = 0; k < 3; k++) spots.push([x + (r() - 0.5) * 3.4, z + (r() - 0.5) * 3.4, 0.7 + r() * 0.4]);
     for (let k = 0; k < 14; k++) spots.push([-18 + (r() - 0.5) * 22, (NILE.z0 + NILE.z1) / 2 + (r() - 0.5) * 4, 0.7 + r() * 0.3]);
     const palms = new InstancedMesh(palmGeo(), cityMat(0xffffff, this.lite, { vertexColors: true }), spots.length);
+    palms.frustumCulled = false;
     spots.forEach(([x, z, s], i) => {
       this.dummy.position.set(x, 0, z);
       this.dummy.rotation.set(0, r() * Math.PI * 2, 0);
@@ -1430,6 +1459,7 @@ export class CityEngine {
     const high = this.tier === 'high';
     const composer = new EffectComposer(this.renderer, { frameBufferType: HalfFloatType, multisampling: this.fx.includes('msaa') ? 4 : 0 });
     composer.addPass(new RenderPass(this.scene, this.camera));
+    composer.addPass(new EffectPass(this.camera, new SanitizeEffect()));
     this.bloom = new BloomEffect({ mipmapBlur: true, luminanceThreshold: 0.9, luminanceSmoothing: 0.25, intensity: 1.0, radius: 0.68, levels: high ? 7 : 5 });
     if (high && !this.fx.includes('notilt')) {
       this.tilt = new TiltShiftEffect({ focusArea: 0.72, feather: 0.3, offset: 0.02, kernelSize: KernelSize.SMALL, resolutionScale: 0.5 });
@@ -1440,7 +1470,7 @@ export class CityEngine {
     const noise = new NoiseEffect({ premultiply: true, blendFunction: BlendFunction.SCREEN });
     noise.blendMode.opacity.value = 0.045;
     composer.addPass(new EffectPass(this.camera, this.bloom, tone, vignette, noise));
-    if (high && !this.fx.includes('nosmaa')) composer.addPass(new EffectPass(this.camera, new SMAAEffect({ preset: SMAAPreset.MEDIUM })));
+    if (high && !this.fx.includes('noaa')) composer.addPass(new EffectPass(this.camera, new FXAAEffect()));
     composer.setSize(this.width, this.height, false);
     this.composer = composer;
   }
@@ -1484,7 +1514,7 @@ export class CityEngine {
     if (this.composer) this.composer.render(dt);
     else this.renderer.render(this.scene, this.camera);
     this.frames++;
-    if (this.frames === 12 || this.frames === 45) this.checkHealth();
+    if (this.frames === 40 || (this.frames === 80 && this.postDropped)) this.checkHealth();
   }
 
   private dir(az: number, el: number, dist: number): Vector3 {
@@ -1600,8 +1630,13 @@ export class CityEngine {
       this.tilt.offset = -this.camSY * 0.9;
     }
     if (this.key.castShadow) {
-      this.key.target.position.set(this.camTgt.x, 0, this.camTgt.z);
-      this.key.position.copy(this.key.target.position).add(this.keyDir);
+      const snap = 8; // move the shadow frustum in whole 8-unit steps so shadow texels never crawl
+      const tx = Math.round(this.camTgt.x / snap) * snap;
+      const tz = Math.round(this.camTgt.z / snap) * snap;
+      if (tx !== this.key.target.position.x || tz !== this.key.target.position.z) {
+        this.key.target.position.set(tx, 0, tz);
+        this.key.position.copy(this.key.target.position).add(this.keyDir);
+      }
     }
   }
 
@@ -1701,7 +1736,6 @@ export class CityEngine {
       let on = 1;
       if (this.intro < 0.78) on = 0;
       else if (this.intro < 0.97) on = Math.sin(time * 47) > 0.1 ? 1 : 0.12;
-      else if (Math.sin(time * 37) * Math.sin(time * 3.1) > 0.985) on = 0.4;
       this.heroSignMat.opacity = on;
       this.heroSignMat.color.setScalar(MathUtils.lerp(1, 1.7, night));
     }

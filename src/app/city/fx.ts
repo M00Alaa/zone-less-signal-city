@@ -260,11 +260,12 @@ float h(vec3 p){ p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p
 void main(){
   vec3 d = normalize(vDir);
   float y = max(d.y, 0.0);
-  vec3 col = mix(uHorizon, uTop, pow(y, 0.5));
-  col += uHaze * pow(1.0 - y, 10.0) * 0.9;
+  vec3 col = mix(uHorizon, uTop, smoothstep(0.0, 0.22, y));
+  col += uHaze * pow(1.0 - y, 18.0) * 0.9;
+  float above = smoothstep(0.0, 0.12, d.y);
   vec3 sd = normalize(uSunDir);
   float sdot = max(dot(d, sd), 0.0);
-  col += uSunCol * (smoothstep(0.99972, 0.99982, sdot) * 6.0 + pow(sdot, 2500.0) * 0.5 + pow(sdot, 120.0) * 0.07 + pow(sdot, 6.0) * 0.08);
+  col += uSunCol * (smoothstep(0.99972, 0.99982, sdot) * 6.0 + pow(sdot, 2500.0) * 0.5 + pow(sdot, 120.0) * 0.05 + pow(sdot, 8.0) * 0.03) * above;
   if (uStars > 0.01) {
     vec3 g = floor(d * 340.0);
     float s = h(g);
