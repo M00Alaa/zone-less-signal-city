@@ -13,10 +13,11 @@ for (const lang of ['en', 'ar'])
       const ctx = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: dpr });
       await ctx.addInitScript((t) => { localStorage.setItem('zl:intro', '1'); localStorage.setItem('zl:theme', t); }, theme);
       const page = await ctx.newPage();
-      await page.goto(`${base}${lang === 'ar' ? '/ar' : '/'}?city=1`, { waitUntil: 'networkidle' });
-      await page.addStyleTag({ content: 'main,.site-header,.site-footer,.c-hud{visibility:hidden!important}.city-stage{visibility:visible!important}.city-stage .city-scrim,.city-stage .city-poster{visibility:hidden!important}' });
-      await page.waitForFunction(() => document.querySelector('.city-stage')?.classList.contains('is-live') && window.__city?.intro >= 1, null, { timeout: 90000 });
-      await page.waitForTimeout(2500);
+      await page.goto(`${base}${lang === 'ar' ? '/ar' : '/'}?city=1&nointro`, { waitUntil: 'networkidle' });
+      await page.addStyleTag({ content: 'main,.site-header,.site-footer,.c-hud,.c-ctrl,.city-loader{visibility:hidden!important}.city-stage{visibility:visible!important}.city-stage .city-scrim,.city-stage .city-poster{visibility:hidden!important}' });
+      await page.waitForFunction(() => document.querySelector('.city-stage')?.classList.contains('is-live') && window.__city?.intro >= 1, null, { timeout: 120000 });
+      await page.waitForFunction(() => window.__city.settle < 0.05, null, { timeout: 90000, polling: 300 }).catch(() => {});
+      await page.waitForTimeout(1500);
       await page.screenshot({ path: `${out}poster-${lang}-${theme}-${vp}.png` });
       await ctx.close();
       console.log('poster', lang, theme, vp);

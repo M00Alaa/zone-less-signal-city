@@ -252,7 +252,7 @@ export function skyMat(): ShaderMaterial {
     },
     vertexShader: `
 varying vec3 vDir;
-void main(){ vDir = normalize(position); vec4 p = projectionMatrix * modelViewMatrix * vec4(position,1.0); gl_Position = p.xyww; }`,
+void main(){ vDir = (modelMatrix * vec4(position, 1.0)).xyz - cameraPosition; vec4 p = projectionMatrix * modelViewMatrix * vec4(position,1.0); gl_Position = p.xyww; }`,
     fragmentShader: `
 uniform vec3 uTop; uniform vec3 uHorizon; uniform vec3 uHaze; uniform vec3 uSunDir; uniform vec3 uSunCol; uniform float uStars; uniform float uTime;
 varying vec3 vDir;
@@ -264,7 +264,7 @@ void main(){
   col += uHaze * pow(1.0 - y, 10.0) * 0.9;
   vec3 sd = normalize(uSunDir);
   float sdot = max(dot(d, sd), 0.0);
-  col += uSunCol * (smoothstep(0.99972, 0.99982, sdot) * 6.0 + pow(sdot, 900.0) * 0.6 + pow(sdot, 60.0) * 0.18 + pow(sdot, 6.0) * 0.08);
+  col += uSunCol * (smoothstep(0.99972, 0.99982, sdot) * 6.0 + pow(sdot, 2500.0) * 0.5 + pow(sdot, 120.0) * 0.07 + pow(sdot, 6.0) * 0.08);
   if (uStars > 0.01) {
     vec3 g = floor(d * 340.0);
     float s = h(g);
