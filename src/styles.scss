@@ -977,7 +977,7 @@ app-city-canvas { position: absolute; inset: 0; display: block; }
 
 /* ---------- The road: one stop per building ---------- */
 .c-road { counter-reset: stop; }
-.c-stop { display: flex; align-items: center; min-height: 118vh; padding-block: 10vh; }
+.c-stop { display: flex; align-items: center; min-height: 200vh; padding-block: 10vh; } /* long run-up per station: a wheel tick moves the camera a little */
 .c-stop__wrap { display: flex; justify-content: flex-start; }
 .c-stop--alt .c-stop__wrap { justify-content: flex-end; }
 .c-card {
@@ -1058,7 +1058,7 @@ app-city-canvas { position: absolute; inset: 0; display: block; }
   .c-hero .hero__joke { display: none; }
   .c-cue { bottom: 14px; }
   .c-welcome { padding-block: 40vh 10vh; }
-  .c-stop { align-items: flex-end; min-height: 100vh; min-height: 100svh; padding-block: 0 9vh; }
+  .c-stop { align-items: flex-end; min-height: 140vh; min-height: 140svh; padding-block: 0 9vh; }
   .c-stop--alt .c-stop__wrap, .c-stop__wrap { justify-content: center; }
   .c-card { padding: 18px 18px 14px; border-radius: 18px; }
   .c-card__shot { display: none; }

@@ -1612,7 +1612,13 @@ export class CityEngine {
     // Windows switch on one by one as the sun goes down.
     U.uLit.value = litIntro * MathUtils.clamp(1.25 - this.dayP * 1.6, 0, 1);
 
-    this.u = damp(this.u, this.uTarget, 4.2, dt);
+    // Scroll -> path progress: frame-rate independent exponential smoothing, plus a speed cap so a burst of
+    // wheel input glides through the city instead of jumping (max 2 stations per second).
+    {
+      const next = damp(this.u, this.uTarget, 2.4, dt);
+      const cap = (this.intro < 1 || this.explore ? 50 : 2) * Math.max(dt, 1 / 240);
+      this.u += MathUtils.clamp(next - this.u, -cap, cap);
+    }
     this.pointerS.x = damp(this.pointerS.x, this.pointer.x, 2.5, dt);
     this.pointerS.y = damp(this.pointerS.y, this.pointer.y, 2.5, dt);
     this.updateCamera(dt, time);
@@ -1730,15 +1736,30 @@ export class CityEngine {
       this.camSY = sy;
       this.firstCam = false;
     } else {
-      const l = 6.5;
+      const l = 3.6;
+      const px = this.camPos.x;
+      const py = this.camPos.y;
+      const pz = this.camPos.z;
       this.camPos.x = damp(this.camPos.x, pos.x, l, dt);
       this.camPos.y = damp(this.camPos.y, pos.y, l, dt);
       this.camPos.z = damp(this.camPos.z, pos.z, l, dt);
+      // clamp camera speed (world units / s) outside the intro and explore mode
+      if (this.intro >= 1 && !this.explore) {
+        const mx = 70 * Math.max(dt, 1 / 240);
+        const dx = this.camPos.x - px;
+        const dy = this.camPos.y - py;
+        const dz = this.camPos.z - pz;
+        const dl = Math.hypot(dx, dy, dz);
+        if (dl > mx) {
+          const k = mx / dl;
+          this.camPos.set(px + dx * k, py + dy * k, pz + dz * k);
+        }
+      }
       this.camTgt.x = damp(this.camTgt.x, tgt.x, l, dt);
       this.camTgt.y = damp(this.camTgt.y, tgt.y, l, dt);
       this.camTgt.z = damp(this.camTgt.z, tgt.z, l, dt);
-      this.camSX = damp(this.camSX, sx, 5, dt);
-      this.camSY = damp(this.camSY, sy, 5, dt);
+      this.camSX = damp(this.camSX, sx, 3, dt);
+      this.camSY = damp(this.camSY, sy, 3, dt);
     }
     this.settle = this.camPos.distanceTo(pos) + Math.abs(this.u - this.uTarget) * 10 + Math.abs(this.camSX - sx) * 50;
     this.camera.position.copy(this.camPos);

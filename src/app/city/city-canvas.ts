@@ -156,7 +156,7 @@ export class CityCanvas {
         // No auto-refresh on window "load": late images finishing mid-scroll made ScrollTrigger reset the page
         // to 0 to re-measure while Lenis was animating. We refresh explicitly once the city is live.
         ScrollTrigger.config({ autoRefreshEvents: 'visibilitychange,DOMContentLoaded,resize' });
-        const lenis = new Lenis({ lerp: 0.085, smoothWheel: true, wheelMultiplier: 0.9 });
+        const lenis = new Lenis({ lerp: 0.055, smoothWheel: true, wheelMultiplier: 0.55, touchMultiplier: 1, syncTouch: false });
         this.lenis = lenis;
         lenis.on('scroll', ScrollTrigger.update);
 
@@ -212,7 +212,7 @@ export class CityCanvas {
           stops.forEach((el, i) => {
             const r = el.getBoundingClientRect();
             const c = r.top + sy + r.height / 2 - vh / 2;
-            const dwell = Math.min(r.height * 0.18, vh * 0.16);
+            const dwell = Math.min(r.height * 0.2, vh * 0.32); // longer rest on each station
             k.push({ y: c - dwell, u: i }, { y: c + dwell, u: i });
             const card = el.querySelector<HTMLElement>('.c-card')?.getBoundingClientRect();
             sides.push(mobile ? 'bottom' : card && card.left + card.width / 2 < innerWidth / 2 ? 'left' : 'right');
