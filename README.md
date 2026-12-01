@@ -4,7 +4,7 @@ Portfolio concept for **Mohamed Alaa**, Angular Frontend Developer. A cinematic,
 every building is one of his 9 projects, and scrolling drives the camera down the road from one to the next.
 The original site lives at <https://github.com/M00Alaa/zone-less>; this repo is a standalone concept.
 
-- **Live:** <https://zone-less-signal-city.vercel.app> (English) · <https://zone-less-signal-city.vercel.app/ar> (Arabic)
+- **Live:** <https://mohamed-alaa-dev.vercel.app> (English) · <https://mohamed-alaa-dev.vercel.app/ar> (Arabic)
 
 ## What it does (v2)
 
