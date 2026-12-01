@@ -201,6 +201,7 @@ export class CityCanvas {
 
         // Scroll -> camera path. Stops dwell for a moment so the card can be read.
         let keys: { y: number; u: number }[] = [];
+        let centers: number[] = [];
         const layout = () => {
           const vh = innerHeight;
           const mobile = innerWidth < 760;
@@ -220,6 +221,7 @@ export class CityCanvas {
           if (endEl) k.push({ y: endEl.getBoundingClientRect().top + sy - vh * 0.35, u: stops.length });
           for (let i = 1; i < k.length; i++) k[i].y = Math.max(k[i].y, k[i - 1].y + 1);
           keys = k;
+          centers = stops.map((_, i) => (k[1 + i * 2].y + k[2 + i * 2].y) / 2);
           const hero = document.querySelector<HTMLElement>('.c-hero__copy')?.getBoundingClientRect();
           const heroSide: Side = mobile ? 'top' : hero && hero.left + hero.width / 2 < innerWidth / 2 ? 'left' : 'right';
           engine.setLayout(sides, heroSide);
@@ -238,6 +240,67 @@ export class CityCanvas {
         };
         layout();
         engine.setProgress(map(scrollY));
+
+        // Soft station snapping: after a wheel/touch gesture comes to rest near a station, glide onto it.
+        // Driven through Lenis itself (no ScrollTrigger snap tween fighting it); never targets the very top.
+        const inOut = (t: number) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+        let gesture = false;
+        let gestureAt = 0;
+        let snapping = false;
+        let snapTimer = 0;
+        const onGesture = () => {
+          gesture = true;
+          snapping = false;
+          gestureAt = performance.now();
+        };
+        const trySnap = () => {
+          if (!gesture || snapping || this.state.explore() || !centers.length) return;
+          if (performance.now() - gestureAt < 150 || Math.abs(lenis.velocity) > 0.35) {
+            snapTimer = window.setTimeout(trySnap, 120);
+            return;
+          }
+          const y = lenis.scroll;
+          let best = -1;
+          for (const c of centers) if (best < 0 || Math.abs(c - y) < Math.abs(best - y)) best = c;
+          gesture = false;
+          if (best < innerHeight * 0.5 || Math.abs(best - y) < 3 || Math.abs(best - y) > innerHeight * 0.3) return;
+          snapping = true;
+          lenis.scrollTo(best, { duration: 1.0, easing: inOut, onComplete: () => (snapping = false) });
+        };
+        lenis.on('scroll', () => {
+          clearTimeout(snapTimer);
+          snapTimer = window.setTimeout(trySnap, 150);
+        });
+
+        // Keyboard: Page Down / Space -> next station, Page Up / Shift+Space -> previous, arrows -> small smooth step.
+        const navKey = (e: KeyboardEvent) => {
+          if (this.state.explore() || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+          const t = e.target as HTMLElement | null;
+          if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(t.tagName))) {
+            if (e.key === ' ' || t.tagName !== 'A') return;
+          }
+          const y = lenis.targetScroll;
+          const vh = innerHeight;
+          const max = lenis.limit;
+          let to: number | null = null;
+          let dur = 1.2;
+          if (e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) to = centers.find((c) => c > y + 8) ?? max;
+          else if (e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) to = [...centers].reverse().find((c) => c < y - 8) ?? 0;
+          else if (e.key === 'ArrowDown') (to = y + vh * 0.14), (dur = 0.6);
+          else if (e.key === 'ArrowUp') (to = y - vh * 0.14), (dur = 0.6);
+          if (to === null) return;
+          e.preventDefault();
+          intent();
+          gesture = false;
+          lenis.scrollTo(Math.max(0, Math.min(max, to)), { duration: dur, easing: inOut });
+        };
+        addEventListener('keydown', navKey);
+        for (const ev of ['wheel', 'touchstart', 'touchmove'] as const) addEventListener(ev, onGesture, { passive: true });
+        cleanups.push(() => {
+          clearTimeout(snapTimer);
+          removeEventListener('keydown', navKey);
+          for (const ev of ['wheel', 'touchstart', 'touchmove'] as const) removeEventListener(ev, onGesture);
+        });
         const st = ScrollTrigger.create({
           start: 0,
           end: 'max',
