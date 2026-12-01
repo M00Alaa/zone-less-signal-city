@@ -1745,7 +1745,7 @@ export class CityEngine {
       this.camPos.z = damp(this.camPos.z, pos.z, l, dt);
       // clamp camera speed (world units / s) outside the intro and explore mode
       if (this.intro >= 1 && !this.explore) {
-        const mx = 70 * Math.max(dt, 1 / 240);
+        const mx = 45 * Math.max(dt, 1 / 240);
         const dx = this.camPos.x - px;
         const dy = this.camPos.y - py;
         const dz = this.camPos.z - pz;
