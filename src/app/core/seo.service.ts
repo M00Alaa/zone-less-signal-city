@@ -24,7 +24,7 @@ export class SeoService {
     const fullTitle = path === '/' ? title : `${title} · ${this.i18n.t(PROFILE.name)}`;
     const abs = (p: string) => `${SITE.url}${p === '/' ? '/' : p}`;
     const url = abs(localizedPath(path, lang));
-    const image = `${SITE.url}/og-image-v4.jpg`;
+    const image = `${SITE.url}/og-image-v3.jpg`;
 
     this.title.setTitle(fullTitle);
     const tags: Record<string, string> = {
