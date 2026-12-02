@@ -7,9 +7,9 @@ import type { Lang } from '../core/lang';
 const en = {
   seo: {
     home: {
-      title: 'Mohamed Alaa — Angular Frontend Developer (Remote, UTC+2)',
+      title: 'Mohamed Alaa — Angular Frontend Developer',
       description:
-        'Angular frontend developer with 3+ years in production (Angular 12 to the latest release). SaaS and enterprise frontends, built from scratch or rebuilt. Based in Cairo, available now for remote roles.',
+        'Angular frontend developer. SaaS and enterprise frontends, built from scratch or rebuilt (Angular 12 to the latest release). Based in Cairo.',
     },
     work: {
       title: 'Work',
@@ -212,9 +212,9 @@ export type UiStrings = typeof en;
 const ar: UiStrings = {
   seo: {
     home: {
-      title: 'محمد علاء — مطوّر واجهات أمامية Angular (عن بُعد، UTC+2)',
+      title: 'محمد علاء — مطوّر واجهات أمامية Angular',
       description:
-        'مطوّر واجهات أمامية متخصص في Angular بخبرة تزيد على 3 سنوات في بيئة الإنتاج (من Angular 12 حتى أحدث إصدار). واجهات لمنصات SaaS وأنظمة المؤسسات، تُبنى من الصفر أو يُعاد بناؤها. مقيم في القاهرة ومتاح الآن للعمل عن بُعد.',
+        'مطوّر واجهات أمامية متخصص في Angular. واجهات لمنصات SaaS وأنظمة المؤسسات، تُبنى من الصفر أو يُعاد بناؤها (من Angular 12 حتى أحدث إصدار). مقيم في القاهرة.',
     },
     work: {
       title: 'الأعمال',

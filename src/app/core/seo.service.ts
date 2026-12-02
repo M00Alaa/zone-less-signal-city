@@ -24,7 +24,7 @@ export class SeoService {
     const fullTitle = path === '/' ? title : `${title} · ${this.i18n.t(PROFILE.name)}`;
     const abs = (p: string) => `${SITE.url}${p === '/' ? '/' : p}`;
     const url = abs(localizedPath(path, lang));
-    const image = `${SITE.url}/og-image.jpg`;
+    const image = `${SITE.url}/og-image-v2.jpg`;
 
     this.title.setTitle(fullTitle);
     const tags: Record<string, string> = {
@@ -33,6 +33,7 @@ export class SeoService {
       'og:description': description,
       'og:url': url,
       'og:image': image,
+      'og:image:alt': 'Mohamed Alaa, Angular Frontend Developer',
       'og:type': path === '/' ? 'profile' : 'website',
       'og:locale': ui.seo.ogLocale,
       'og:locale:alternate': lang === 'ar' ? 'en_US' : 'ar_EG',
